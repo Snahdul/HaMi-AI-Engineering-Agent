@@ -14,6 +14,10 @@ internal static class Program
             || args.Length == 5 && args[0] == "pair-acceptance-73-resume")
             return await PairAcceptanceEntry.RunAsync(args);
 
+        // Inspect only the historical, interrupted Issue #73 acceptance.
+        if (args.Length == 5 && args[0] == "pair-acceptance-73-inspect")
+            return await PersistenceBridgeProbe.InspectInterruptedPairAsync(args[1], args[2], args[3], args[4]);
+
         // Focused offline preflight: real SDK over in-memory HTTP fixtures only.
         if (args.Length == 1 && args[0] == "reserved-model-response-self-test")
         {
