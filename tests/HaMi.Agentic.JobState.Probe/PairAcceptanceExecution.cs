@@ -139,9 +139,16 @@ internal static partial class PersistenceBridgeProbe
                 RequireAction(formatter ? OrderWorkflowAction.VerifyFormatter : OrderWorkflowAction.VerifyCalculator);
             }
 
-            async Task RecordGuestAsync(OrderGuestOutcome? result, Func<OrderGuestOutcome, object> command)
+            async Task RecordGuestAsync(ReservedGuestResult result, Func<OrderGuestOutcome, object> command)
             {
-                var outcome = result ?? throw new InvalidOperationException("ACCEPTANCE_GUEST_UNCONFIRMED");
+                if (result is GuestRunFailed failed)
+                {
+                    var failure = failed.Failure;
+                    Console.WriteLine(FormattableString.Invariant(
+                        $"ACCEPTANCE_GUEST_FAILED: step={failure.Reservation.Step}; operation={failure.Reservation.OperationId}; kind={failure.Kind}; report={failure.ReportHash}; cleanup=confirmed"));
+                }
+
+                var outcome = ReservedGuestResults.RequireSuccess(result);
                 _ = await DevelopmentOrderCompletion.RecordGuestAsync(claim, current.Ledger, outcome,
                     async observed =>
                     {

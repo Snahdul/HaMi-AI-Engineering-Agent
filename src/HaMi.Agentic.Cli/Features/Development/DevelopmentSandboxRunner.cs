@@ -65,7 +65,7 @@ internal static class DevelopmentSandboxRunner
         [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
         string? VerifiedBy = null);
 
-    private sealed record SandboxRunResult(int ExitCode, byte[]? SuccessfulReport);
+    private sealed record SandboxRunResult(int ExitCode, byte[]? ReportBytes);
 
     public static async Task<int> RunAsync(
         string repo, string source, string project, string mode, string resultsDirectory,
@@ -77,7 +77,7 @@ internal static class DevelopmentSandboxRunner
     // current authorization and budget admission. Never call during replay.
     // The caller supplies an existing private, exclusively controlled
     // results root and a reviewed immutable source snapshot.
-    internal static Task<OrderGuestOutcome?> RunReservedAsync(string repo, string source, string resultsDirectory,
+    internal static Task<ReservedGuestResult> RunReservedAsync(string repo, string source, string resultsDirectory,
         DevelopmentJobStateStore.Lease owner, DevelopmentOrderOperationLedger acknowledged,
         OrderOperationReservation reservation, Action<string, string, long, int>? phaseObserver = null,
         CancellationToken cancellationToken = default) =>
@@ -87,7 +87,7 @@ internal static class DevelopmentSandboxRunner
     // Specific reviewed S01 entry. The preceding completed model ledger
     // and fresh acknowledged guest ledger must describe the same transition.
     // Authorization and the actual Persist acknowledgement remain host duties.
-    internal static Task<OrderGuestOutcome?> RunCalculatorReservedAsync(string repo, string source, string resultsDirectory,
+    internal static Task<ReservedGuestResult> RunCalculatorReservedAsync(string repo, string source, string resultsDirectory,
         DevelopmentJobStateStore.Lease owner, DevelopmentOrderOperationLedger completedModel,
         DevelopmentOrderOperationLedger acknowledged, OrderOperationReservation reservation,
         Action<string, string, long, int> phaseObserver, CancellationToken cancellationToken = default) =>
@@ -96,7 +96,7 @@ internal static class DevelopmentSandboxRunner
 
     // Fixed reviewed S02 entry. The accepted predecessor view and its
     // validated inputs are required in addition to the completed model view.
-    internal static Task<OrderGuestOutcome?> RunFormatterReservedAsync(string repo, string source, string resultsDirectory,
+    internal static Task<ReservedGuestResult> RunFormatterReservedAsync(string repo, string source, string resultsDirectory,
         DevelopmentJobStateStore.Lease owner, DevelopmentOrderOperationLedger acceptedLedger,
         DevelopmentOrderOperationLedger completedModel, OrderFormatterInputs inputs,
         DevelopmentOrderOperationLedger acknowledged, OrderOperationReservation reservation,
@@ -107,7 +107,7 @@ internal static class DevelopmentSandboxRunner
 
     // Fixed FINAL entry: both accepted step histories and their independent
     // observations are mandatory before consuming the guest dispatch.
-    internal static Task<OrderGuestOutcome?> RunIntegrationReservedAsync(string repo, string source, string resultsDirectory,
+    internal static Task<ReservedGuestResult> RunIntegrationReservedAsync(string repo, string source, string resultsDirectory,
         DevelopmentJobStateStore.Lease owner, OrderPairHistory history, OrderPairObservation observed,
         DevelopmentOrderOperationLedger acknowledged, OrderOperationReservation reservation,
         Action<string, string, long, int> phaseObserver, CancellationToken cancellationToken = default) =>
@@ -116,7 +116,7 @@ internal static class DevelopmentSandboxRunner
 
     // Offline probe supplies the transport, not a result or report path.
     // The production entry above fixes the executable and command surface.
-    internal static async Task<OrderGuestOutcome?> RunReservedCoreAsync(string repo, string source, string resultsDirectory,
+    internal static async Task<ReservedGuestResult> RunReservedCoreAsync(string repo, string source, string resultsDirectory,
         DevelopmentJobStateStore.Lease owner, DevelopmentOrderOperationLedger acknowledged,
         OrderOperationReservation reservation,
         Func<TimeSpan, CancellationToken, string[], DevelopmentOrderSafetyWindow?, Task<SandboxProcess>> transport,
@@ -177,24 +177,54 @@ internal static class DevelopmentSandboxRunner
         SandboxRunResult result = await RunCoreAsync(repo, source, "Demo.csproj", "run", resultsDirectory, phaseObserver, reservation,
             (limit, token, arguments) => transport(limit, token, arguments, safety), deadline, safety,
             verifier: verifier);
-        if (result.ExitCode != 0)
-            return null;
-
-        // Only a successful live return can supply the original serialized
-        // bytes. Never reopen a raw report or adopt it on recovery.
-        byte[] bytes = result.SuccessfulReport ?? throw new InvalidOperationException("ORDER_GUEST_CAPTURE_MISSING");
+        // Only live runner bytes are eligible, never a raw report reopened
+        // from the diagnostic directory after return or process recovery.
+        byte[] bytes = result.ReportBytes ?? throw new InvalidOperationException("ORDER_GUEST_CAPTURE_MISSING");
+        bool succeeded = result.ExitCode == 0
+            && DevelopmentOrderGuestReconciliation.IsSuccessfulReport(reservation, bytes);
+        GuestFailureKind failure = result.ExitCode != 0
+            ? DevelopmentOrderGuestReconciliation.ClassifyFailure(reservation, bytes)
+            : GuestFailureKind.Unconfirmed;
+        if (!succeeded && failure == GuestFailureKind.Unconfirmed)
+            return new GuestRunUnknown(GuestUnknownReason.ReportUnconfirmed);
         DevelopmentOrderClaim claim = owner.CurrentOrder ?? throw new InvalidOperationException("Order claim missing.");
         safety.Check();
         _ = owner.RequireOrderSnapshotManifest(reservation);
         owner.RequireOrderGuestDispatch(reservation);
         string name = RecoverySandboxName(DevelopmentOrderGuestReconciliation.RunId(reservation));
-        SandboxProcess observed = await transport(safety.Limit(TimeSpan.FromSeconds(30)), safety.Token,
-            ["inspect", name], safety);
+        SandboxProcess observed;
+        try
+        {
+            observed = await transport(safety.Limit(TimeSpan.FromSeconds(30)), safety.Token,
+                ["inspect", name], safety);
+        }
+        catch (TimeoutException)
+        {
+            safety.Check();
+            return new GuestRunUnknown(GuestUnknownReason.ObservationTimeout);
+        }
+
         safety.Check();
+        if (!IsConfirmedAbsent(DevelopmentOrderGuestReconciliation.RunId(reservation),
+                observed.ExitCode, observed.Output, observed.Error))
+            return new GuestRunUnknown(GuestUnknownReason.RemovalUnconfirmed);
+
+        if (!succeeded)
+        {
+            // Distinct immutable failure evidence, never a successful guest
+            // report, a journal completion or permission to retry.
+            var failed = new OrderGuestFailure(1, claim.ArchiveHash, reservation,
+                DevelopmentOrderGuestReconciliation.RunId(reservation), DevelopmentJobState.Hash(bytes),
+                DateTime.UtcNow.Ticks, failure);
+            owner.StoreOrderGuestFailure(failed, bytes);
+            safety.Check();
+            return new GuestRunFailed(failed);
+        }
+
         var outcome = DevelopmentOrderGuestReconciliation.Observe(claim.ArchiveHash, reservation, bytes,
             observed.ExitCode, observed.Output, observed.Error, DateTime.UtcNow.Ticks);
         if (outcome is null)
-            return null;
+            return new GuestRunUnknown(GuestUnknownReason.ReportUnconfirmed);
 
         // Existing protected slot revalidates the claim/archive, manifest,
         // dispatch and canonical bytes; exclusive flushed write/readback.
@@ -203,7 +233,7 @@ internal static class DevelopmentSandboxRunner
         safety.Check();
         owner.StoreOrderGuestReport(outcome, reservation, bytes);
         safety.Check();
-        return outcome;
+        return new GuestRunSucceeded(outcome);
     }
 
     private static async Task<SandboxRunResult> RunCoreAsync(
@@ -566,7 +596,7 @@ internal static class DevelopmentSandboxRunner
             && (mode == "build" || execution == 0)
             && (verifier is null || verifiedBy == verifier);
         safety?.Check();
-        return new(succeeded ? 0 : 1, succeeded ? reportBytes : null);
+        return new(succeeded ? 0 : 1, reportBytes);
     }
 
     private static bool EntryExists(string path)

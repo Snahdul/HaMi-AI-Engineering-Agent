@@ -5,8 +5,9 @@ using System.Text.Json.Serialization;
 namespace HaMi.Agentic.Cli.Features.Development;
 
 // A known successful guest operation is not an independently accepted step.
-// Nonzero/ambiguous exits, timeout, missing report or unknown cleanup remain
-// blocked in this first reconciliation slice. No effect is dispatched here.
+// Only successful guest reports confer journal completion authority here.
+// Live failures have a distinct evidence type; historical diagnostics do not
+// become authoritative outcomes. No effect is dispatched here.
 internal sealed record OrderGuestOutcome(
     int Version, string ArchiveHash, OrderOperationReservation Reservation,
     string RunId, string ReportHash, long ObservedUtcTicks)
@@ -102,6 +103,58 @@ internal static class DevelopmentOrderGuestReconciliation
             return false;
 
         return true;
+    }
+
+    // A known unsuccessful command or semantic rejection must have an exact
+    // canonical live report, verified snapshot and confirmed removal. The
+    // caller additionally requires a fresh independent absence observation.
+    // Unknown transport/timeout/cleanup errors are not classified as failures.
+    internal static GuestFailureKind ClassifyFailure(OrderOperationReservation reservation, byte[] bytes)
+    {
+        string runId = RunId(reservation);
+        if (bytes.Length is 0 or > MaxReportBytes)
+            return GuestFailureKind.Unconfirmed;
+        DevelopmentSandboxRunner.SandboxRunReport? report;
+        try
+        {
+            report = JsonSerializer.Deserialize<DevelopmentSandboxRunner.SandboxRunReport>(bytes, ReportOptions);
+        }
+        catch (JsonException)
+        {
+            return GuestFailureKind.Unconfirmed;
+        }
+
+        if (report is null || !bytes.AsSpan().SequenceEqual(JsonSerializer.SerializeToUtf8Bytes(report, ReportOptions))
+            || report.SchemaVersion is not (4 or 5) || report.VerifiedBy is not null
+            || report.RunId != runId || report.Project != "Demo.csproj" || report.Mode != "run"
+            || report.SnapshotHash != reservation.SnapshotHash || report.TimedOut || !report.SandboxRemovalSucceeded
+            || report.CreateMilliseconds < 0 || report.CopyMilliseconds < 0 || report.RestoreMilliseconds < 0
+            || report.BuildMilliseconds < 0 || report.ExecutionMilliseconds < 0
+            || report.CleanupMilliseconds < 0 || report.TotalMilliseconds < 0)
+            return GuestFailureKind.Unconfirmed;
+
+        if (report.Error is null)
+        {
+            if (report.RestoreExitCode > 0 && report.BuildExitCode == -1 && report.ExecutionExitCode == -1)
+                return GuestFailureKind.RestoreNonzero;
+            if (report.RestoreExitCode == 0 && report.BuildExitCode > 0 && report.ExecutionExitCode == -1)
+                return GuestFailureKind.BuildNonzero;
+            if (report.RestoreExitCode == 0 && report.BuildExitCode == 0 && report.ExecutionExitCode > 0)
+                return GuestFailureKind.ExecutionNonzero;
+        }
+
+        if (report.SchemaVersion == 5 && report.RestoreExitCode == 0
+            && report.BuildExitCode == 0 && report.ExecutionExitCode == 0
+            && report.Error == (reservation.Step switch
+            {
+                "S01" => "ORDER_CALCULATOR_VERIFIER_STDOUT",
+                "S02" => "ORDER_FORMATTER_VERIFIER_STDOUT",
+                "FINAL" => "ORDER_FINAL_VERIFIER_STDOUT",
+                _ => throw new InvalidOperationException("ORDER_GUEST_FAILURE_STEP")
+            }))
+            return GuestFailureKind.SemanticMismatch;
+
+        return GuestFailureKind.Unconfirmed;
     }
 
     // A legacy successful guest report must never satisfy the independent

@@ -428,10 +428,11 @@ internal static partial class PersistenceBridgeProbe
 
     // Separate disposable storage/transport integration fixture. Existing
     // process-kill cases retain their exact historical reference reports.
-    private static async Task TestLiveGuestCaptureAsync(string prefix)
+    internal static async Task TestLiveGuestCaptureAsync(string prefix)
     {
-        foreach (string scenario in new[] { "success", "raw-replaced", "nonzero", "late-inspect-unknown", "late-inspect-timeout",
-            "calculator-success", "calculator-wrong-output", "calculator-stderr", "calculator-extra-output" })
+        foreach (string scenario in new[] { "success", "raw-replaced", "nonzero", "restore-nonzero", "build-nonzero",
+            "nonzero-raw-replaced", "nonzero-late-inspect-unknown", "nonzero-cleanup-unknown",
+            "late-inspect-unknown", "late-inspect-timeout", "calculator-success", "calculator-wrong-output", "calculator-stderr", "calculator-extra-output" })
         {
             string root = Path.Combine(Path.GetTempPath(), prefix + Guid.NewGuid().ToString("N"));
             var store = DevelopmentJobStateRoot.OpenOrderProbeFixture(root, create: true);
@@ -525,13 +526,15 @@ internal static partial class PersistenceBridgeProbe
                             else if (!created || removed)
                             {
                                 response = new(1, "", absent);
+                                if (removed && scenario == "nonzero-cleanup-unknown")
+                                    response = new(1, "", "backend unavailable");
                                 if (File.Exists(raw))
                                 {
                                     afterReturn++;
                                     original = File.ReadAllBytes(raw);
-                                    if (scenario == "raw-replaced")
+                                    if (scenario is "raw-replaced" or "nonzero-raw-replaced")
                                         File.WriteAllText(raw, "not the captured report");
-                                    if (scenario == "late-inspect-unknown")
+                                    if (scenario is "late-inspect-unknown" or "nonzero-late-inspect-unknown")
                                         response = new(1, "", "backend unavailable");
                                     if (scenario == "late-inspect-timeout")
                                         throw new TimeoutException("fixture late inspect");
@@ -550,12 +553,17 @@ internal static partial class PersistenceBridgeProbe
                                 response = new(0, "11.0.100", "");
                             else if (args.Contains("hami-snapshot", StringComparer.Ordinal))
                                 response = new(0, guestOutput, "");
+                            else if (args.Contains("restore", StringComparer.Ordinal) && scenario == "restore-nonzero")
+                                response = new(1, "", "");
+                            else if (args.Contains("build", StringComparer.Ordinal) && scenario == "build-nonzero")
+                                response = new(1, "", "");
                             else if (args.Contains("run", StringComparer.Ordinal))
                             {
                                 string marker = DevelopmentOrderCalculatorVerifier.ExpectedStdout + "\n";
                                 response = scenario switch
                                 {
-                                    "nonzero" => new(1, "", ""),
+                                    "nonzero" or "nonzero-raw-replaced" or "nonzero-late-inspect-unknown"
+                                        or "nonzero-cleanup-unknown" => new(134, "", ""),
                                     "calculator-success" => new(0, marker, ""),
                                     "calculator-wrong-output" => new(0, "HaMi pair acceptance passed\n", ""),
                                     "calculator-stderr" => new(0, marker, "unexpected diagnostic"),
@@ -586,24 +594,74 @@ internal static partial class PersistenceBridgeProbe
                         throw new InvalidOperationException("Wrong calculator snapshot reached transport.");
                 }
 
-                OrderGuestOutcome? outcome = null;
-                bool timeout = false;
-                try
-                {
-                    outcome = await DevelopmentSandboxRunner.RunReservedCoreAsync(repo, source, results, owner,
-                        ledger, reservation, Transport, (_, _, _, _) => { }, completedCalculatorModel: completedModel);
-                }
-                catch (TimeoutException ex) when (scenario == "late-inspect-timeout" && ex.Message == "fixture late inspect")
-                {
-                    timeout = true;
-                }
+                var result = await DevelopmentSandboxRunner.RunReservedCoreAsync(repo, source, results, owner,
+                    ledger, reservation, Transport, (_, _, _, _) => { }, completedCalculatorModel: completedModel);
 
                 bool success = scenario is "success" or "raw-replaced" or "calculator-success";
-                bool unsuccessfulExecution = scenario == "nonzero" || calculator && !success;
-                if ((outcome is not null) != success || timeout != (scenario == "late-inspect-timeout")
-                    || !created || !removed || afterReturn != (unsuccessfulExecution ? 0 : 1)
+                GuestFailureKind expectedFailure = scenario switch
+                {
+                    "restore-nonzero" => GuestFailureKind.RestoreNonzero,
+                    "build-nonzero" => GuestFailureKind.BuildNonzero,
+                    "nonzero" or "nonzero-raw-replaced" => GuestFailureKind.ExecutionNonzero,
+                    "calculator-wrong-output" or "calculator-stderr" or "calculator-extra-output" => GuestFailureKind.SemanticMismatch,
+                    _ => GuestFailureKind.Unconfirmed
+                };
+                bool expectedResult = result switch
+                {
+                    GuestRunSucceeded => success,
+                    GuestRunFailed failed => expectedFailure != GuestFailureKind.Unconfirmed && failed.Failure.Kind == expectedFailure,
+                    GuestRunUnknown unknown => scenario switch
+                    {
+                        "late-inspect-timeout" => unknown.Reason == GuestUnknownReason.ObservationTimeout,
+                        "late-inspect-unknown" or "nonzero-late-inspect-unknown" => unknown.Reason == GuestUnknownReason.RemovalUnconfirmed,
+                        "nonzero-cleanup-unknown" => unknown.Reason == GuestUnknownReason.ReportUnconfirmed,
+                        _ => false
+                    },
+                    null => false
+                };
+                if (!expectedResult || !created || !removed || afterReturn != (scenario == "nonzero-cleanup-unknown" ? 0 : 1)
                     || !File.Exists(raw) || ledger.Pending != reservation || ledger.Guests != 1)
                     throw new InvalidOperationException("Live guest capture outcome differs: " + scenario);
+                var outcome = result is GuestRunSucceeded succeeded ? succeeded.Outcome : null;
+                if (result is GuestRunFailed failedResult)
+                {
+                    var failure = failedResult.Failure;
+                    byte[] capturedFailure = owner.RequireOrderGuestFailure(failure);
+                    if (original is null || !capturedFailure.SequenceEqual(original)
+                        || DevelopmentOrderGuestReconciliation.IsSuccessfulReport(reservation, capturedFailure))
+                        throw new InvalidOperationException("Protected failure differs from live bytes.");
+                    Reject(() => ReservedGuestResults.RequireSuccess(result));
+                    Reject(() => owner.StoreOrderGuestFailure(failure, capturedFailure));
+                    Reject(() => owner.RequireOrderGuestFailure(failure with { ReportHash = new string('A', 64) }));
+                    var invalidSuccess = new OrderGuestOutcome(1, failure.ArchiveHash, reservation,
+                        failure.RunId, failure.ReportHash, failure.ObservedUtcTicks);
+                    Reject(() => owner.RequireOrderGuestReport(invalidSuccess, reservation));
+                    Reject(() => owner.StoreOrderGuestReport(invalidSuccess, reservation, capturedFailure));
+                    var failureReport = System.Text.Json.JsonSerializer.Deserialize<DevelopmentSandboxRunner.SandboxRunReport>(
+                        capturedFailure, new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web))
+                        ?? throw new InvalidOperationException("Failure report missing.");
+                    byte[] Encode(DevelopmentSandboxRunner.SandboxRunReport value) =>
+                        System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(value,
+                            new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web) { WriteIndented = true });
+                    foreach (var invalid in new[]
+                    {
+                        failureReport with { SandboxRemovalSucceeded = false },
+                        failureReport with { TimedOut = true },
+                        failureReport with { SnapshotHash = new string('0', 64) },
+                        failureReport with { Error = "unconfirmed transport" }
+                    })
+                        if (DevelopmentOrderGuestReconciliation.ClassifyFailure(reservation, Encode(invalid)) != GuestFailureKind.Unconfirmed)
+                            throw new InvalidOperationException("Unconfirmed report classified as known failure.");
+                    if (DevelopmentOrderGuestReconciliation.ClassifyFailure(reservation, [.. capturedFailure, 0x20]) != GuestFailureKind.Unconfirmed)
+                        throw new InvalidOperationException("Noncanonical failure report accepted.");
+                    string failurePath = journal + (calculator ? ".guest-failure-2" : ".guest-failure-1");
+                    byte[] receipt = File.ReadAllBytes(failurePath);
+                    File.WriteAllBytes(failurePath, [.. receipt, 0x20]);
+                    try { Reject(() => owner.RequireOrderGuestFailure(failure)); }
+                    finally { File.WriteAllBytes(failurePath, receipt); }
+                }
+                else if (File.Exists(journal + (calculator ? ".guest-failure-2" : ".guest-failure-1")))
+                    throw new InvalidOperationException("Unknown or successful result wrote failure receipt.");
                 owner.RequireOrderGuestDispatch(reservation);
                 string slot = journal + (calculator ? ".guest-report-2" : ".guest-report-1");
                 if (success)
@@ -1300,7 +1358,7 @@ internal static partial class PersistenceBridgeProbe
             return Task.FromResult(response);
         }
 
-        Task<OrderGuestOutcome?> Run(DevelopmentOrderOperationLedger ack, OrderPairHistory? pair, OrderPairObservation? observation) =>
+        Task<ReservedGuestResult> Run(DevelopmentOrderOperationLedger ack, OrderPairHistory? pair, OrderPairObservation? observation) =>
             DevelopmentSandboxRunner.RunReservedCoreAsync(CalculatorRepository(root), source, results, owner,
                 ack, proposal, Transport, (_, _, _, _) => { }, pairHistory: pair, pairObservation: observation);
 
@@ -1324,11 +1382,13 @@ internal static partial class PersistenceBridgeProbe
         if (calls != 0 || File.Exists(journal + ".guest-dispatch-5"))
             throw new InvalidOperationException("Invalid integration context reached dispatch.");
 
-        var outcome = await Run(acknowledged, history, observed);
+        var result = await Run(acknowledged, history, observed);
         owner.RequireOrderGuestDispatch(proposal);
         if (finalCrash == "wrong-output")
         {
-            if (outcome is not null || !created || !removed || executions != 1
+            if (result is not GuestRunFailed { Failure.Kind: GuestFailureKind.SemanticMismatch } failed
+                || !created || !removed || executions != 1 || afterReturn != 1 || originalReport is null
+                || !owner.RequireOrderGuestFailure(failed.Failure).SequenceEqual(originalReport)
                 || File.Exists(journal + ".guest-report-5"))
                 throw new InvalidOperationException("Wrong integration marker produced a successful outcome.");
             int priorCalls = calls;
@@ -1337,8 +1397,7 @@ internal static partial class PersistenceBridgeProbe
                 throw new InvalidOperationException("Wrong-marker dispatch repeated.");
             return;
         }
-        if (outcome is null)
-            throw new InvalidOperationException("Integration runner returned no outcome.");
+        var outcome = ReservedGuestResults.RequireSuccess(result);
         byte[] captured = owner.RequireOrderGuestReport(outcome, proposal);
         if (!created || !removed || executions != 1 || afterReturn != 1 || originalReport is null
             || !captured.SequenceEqual(originalReport) || captured.SequenceEqual(File.ReadAllBytes(raw))
@@ -1546,7 +1605,7 @@ internal static partial class PersistenceBridgeProbe
             return Task.FromResult(response);
         }
 
-        Task<OrderGuestOutcome?> Run(DevelopmentOrderOperationLedger ack, OrderFormatterInputs handover) =>
+        Task<ReservedGuestResult> Run(DevelopmentOrderOperationLedger ack, OrderFormatterInputs handover) =>
             DevelopmentSandboxRunner.RunReservedCoreAsync(CalculatorRepository(root), source, results, owner,
                 ack, proposal, Transport, (_, _, _, _) => { }, completedFormatterModel: completed,
                 acceptedCalculatorLedger: accepted, formatterInputs: handover);
@@ -1570,10 +1629,14 @@ internal static partial class PersistenceBridgeProbe
         if (calls != 0 || File.Exists(journal + ".guest-dispatch-4"))
             throw new InvalidOperationException("Invalid formatter context reached dispatch.");
 
-        var outcome = await Run(acknowledged, inputs);
+        var result = await Run(acknowledged, inputs);
+        var outcome = result is GuestRunSucceeded succeeded ? succeeded.Outcome : null;
         if ((outcome is not null) != expectSuccess || !created || !removed || executions != 1
-            || afterReturn != (expectSuccess ? 1 : 0) || !File.Exists(raw))
+            || afterReturn != 1 || !File.Exists(raw))
             throw new InvalidOperationException("Formatter runner outcome differs.");
+        if (!expectSuccess && (result is not GuestRunFailed { Failure.Kind: GuestFailureKind.SemanticMismatch } failed
+            || originalReport is null || !owner.RequireOrderGuestFailure(failed.Failure).SequenceEqual(originalReport)))
+            throw new InvalidOperationException("Formatter failure evidence differs.");
         owner.RequireOrderGuestDispatch(proposal);
         string reportSlot = journal + ".guest-report-4";
         if (outcome is not null)
@@ -1893,9 +1956,9 @@ internal static partial class PersistenceBridgeProbe
 
                 // Both generated formatter cases now persist guest admission.
                 // Kill the third owner at success or unresolved wrong marker.
-                string[] guestSlots = ["snapshot-4", "guest-dispatch-4", "guest-report-4"];
+                string[] guestSlots = ["snapshot-4", "guest-dispatch-4", "guest-report-4", "guest-failure-4"];
                 bool formatterGuestScenario = calculatorScenario && (!formatterScenario || budgetGenerated);
-                bool[] expectedGuestSlots = [true, true, successfulFormatter];
+                bool[] expectedGuestSlots = [true, true, successfulFormatter, !successfulFormatter];
                 byte[][] guestEvidence = [];
                 if (formatterGuestScenario)
                 {
@@ -1956,9 +2019,9 @@ internal static partial class PersistenceBridgeProbe
                     await expectOwnership(root, "ACQUIRED:order");
                 }
 
-                string[] finalSlots = ["snapshot-5", "guest-dispatch-5", "guest-report-5"];
+                string[] finalSlots = ["snapshot-5", "guest-dispatch-5", "guest-report-5", "guest-failure-5"];
                 bool[] expectedFinalSlots = [successfulFormatter, successfulFormatter && scenario != "model-final-pre-dispatch",
-                    budgetGenerated || scenario is "model-accepted" or "model-final-orphan"];
+                    budgetGenerated || scenario is "model-accepted" or "model-final-orphan", scenario == "model-final-wrong-output"];
                 byte[][] finalEvidence = [];
                 if (successfulFormatter)
                 {

@@ -25,6 +25,12 @@ internal static class Program
             return 0;
         }
 
+        if (args.Length == 1 && args[0] == "reserved-guest-result-self-test")
+        {
+            await PersistenceBridgeProbe.TestLiveGuestCaptureAsync(Prefix);
+            return 0;
+        }
+
         if (args.Length == 1 && args[0] == "order-abandonment-self-test")
         {
             await PersistenceBridgeProbe.SelfTestAbandonmentAsync();
