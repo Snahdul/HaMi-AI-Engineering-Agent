@@ -87,6 +87,7 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
         OrderCheck.Require(ownIssue > 0, "ACCEPTANCE_REGISTRY_ISSUE");
         using var backend = AcquireSandboxBackend();
         int count = 0;
+        var abandoned = new HashSet<int>();
         foreach (string path in Directory.EnumerateFileSystemEntries(root))
         {
             OrderCheck.Require(++count <= 8192, "ACCEPTANCE_REGISTRY_SIZE");
@@ -105,6 +106,24 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
             validatePrivateEntry!(path, false);
             if (suffix == ".lock")
                 continue;
+            string prefix = Path.Combine(root, "issue-" + issue.ToString(CultureInfo.InvariantCulture));
+            if (RegularFileExists(prefix + OrderAbandonment.Suffix))
+            {
+                if (abandoned.Add(issue))
+                {
+                    // Backend lock is already held; a busy historical issue
+                    // fails closed instead of waiting for its lease.
+                    string lockPath = prefix + ".lock";
+                    OrderCheck.Require(RegularFileExists(lockPath), "ORDER_ABANDONMENT_LOCK");
+                    validatePrivateEntry!(lockPath, false);
+                    using var historical = new FileStream(lockPath, FileMode.Open,
+                        FileAccess.ReadWrite, FileShare.None);
+                    _ = ReadAbandonedOrder(prefix, issue, validatePrivateEntry!);
+                }
+
+                continue;
+            }
+
             // Any other V2 claim, legacy marker, incomplete claim or orphan
             // evidence is conservatively blocked; never clear it here.
             OrderCheck.Require(suffix == ".json", "ACCEPTANCE_OTHER_EFFECT_UNKNOWN");
@@ -219,6 +238,65 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
         return true;
     }
 
+    private sealed record ModelDispatchReceipt(int Version, string ArchiveHash,
+        OrderOperationReservation Reservation, string InputHash);
+
+    private sealed record AbandonmentInputs(DevelopmentOrderClaim Claim, string ClaimHash,
+        string JournalHash, string DispatchHash, byte[] DispatchBytes);
+
+    // Only the first-model/no-guest layout is supported. Anything extra,
+    // incomplete, linked, or altered blocks the terminal disposition.
+    private static AbandonmentInputs ReadAbandonmentInputs(string prefix, int issue,
+        Action<string, bool> validate, bool terminal)
+    {
+        string directory = Path.GetDirectoryName(prefix)!;
+        string name = Path.GetFileName(prefix);
+        string[] suffixes = [".json", ".lock", ".order-approval", ".order.db", ".order.db.model-dispatch-1"];
+        if (terminal)
+            suffixes = [.. suffixes, OrderAbandonment.Suffix];
+        OrderCheck.Require(Directory.EnumerateFileSystemEntries(directory, name + ".*")
+            .Select(Path.GetFileName).ToHashSet(StringComparer.Ordinal)
+            .SetEquals(suffixes.Select(suffix => name + suffix)), "ORDER_ABANDONMENT_SCOPE");
+
+        foreach (string suffix in suffixes)
+        {
+            string path = prefix + suffix;
+            OrderCheck.Require(RegularFileExists(path), "ORDER_ABANDONMENT_FILE");
+            // The caller validated the existing lock before opening it.
+            if (suffix != ".lock")
+                validate(path, false);
+        }
+
+        byte[] claimBytes = ReadClaimBytes(prefix + ".json");
+        var claim = DevelopmentOrderClaim.Parse(claimBytes, issue);
+        _ = DevelopmentOrderArchive.Parse(DevelopmentJobEvidence.ReadBoundedFile(
+            prefix + ".order-approval", DevelopmentOrderArchive.MaxBytes), claim);
+        byte[] journal = DevelopmentJobEvidence.ReadBoundedFile(prefix + ".order.db", 1024 * 1024);
+        OrderCheck.Require(journal.Length >= 100 && journal.AsSpan(0, 16).SequenceEqual("SQLite format 3\0"u8),
+            "ORDER_ABANDONMENT_JOURNAL");
+        byte[] dispatch = DevelopmentJobEvidence.ReadBoundedFile(prefix + ".order.db.model-dispatch-1",
+            DevelopmentOrderOperationLedger.EventMaxBytes);
+        return new(claim, DevelopmentJobState.Hash(claimBytes), DevelopmentJobState.Hash(journal),
+            DevelopmentJobState.Hash(dispatch), dispatch);
+    }
+
+    private static void RequireAbandonmentBinding(OrderAbandonment disposition, AbandonmentInputs inputs)
+    {
+        disposition.RequireBinding(inputs.Claim, inputs.ClaimHash, inputs.JournalHash, inputs.DispatchHash);
+        byte[] expected = OrderStorageJson.Encode(new ModelDispatchReceipt(1, inputs.Claim.ArchiveHash,
+            disposition.Reservation, inputs.Claim.Binding.CalculatorBaselineHash), DevelopmentOrderOperationLedger.EventMaxBytes);
+        OrderCheck.Require(inputs.DispatchBytes.AsSpan().SequenceEqual(expected), "ORDER_ABANDONMENT_DISPATCH");
+    }
+
+    private static OrderAbandonment ReadAbandonedOrder(string prefix, int issue, Action<string, bool> validate)
+    {
+        var inputs = ReadAbandonmentInputs(prefix, issue, validate, terminal: true);
+        var disposition = OrderStorageJson.Decode<OrderAbandonment>(DevelopmentJobEvidence.ReadBoundedFile(
+            prefix + OrderAbandonment.Suffix, OrderAbandonment.MaxBytes), OrderAbandonment.MaxBytes);
+        RequireAbandonmentBinding(disposition, inputs);
+        return disposition;
+    }
+
     // The open file handle provides exclusive sharing across cooperating
     // processes. Keep the lock file permanently; never unlink a live lock.
     // The persisted state remains the claim even after the OS releases the handle.
@@ -261,6 +339,8 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
             try
             {
                 _ = RegularFileExists(lockPath);
+                if (RegularFileExists(prefix + OrderAbandonment.Suffix))
+                    throw new InvalidOperationException("ORDER_ABANDONED");
                 // Never infer an uncommitted transition from an abandoned temp file.
                 // Preserve it for explicit reconciliation; no automatic deletion.
                 if (RegularFileExists(nextPath))
@@ -309,6 +389,42 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
             validatePrivateEntry?.Invoke(approvalPath, false);
             byte[] bytes = DevelopmentJobEvidence.ReadBoundedFile(approvalPath, DevelopmentOrderArchive.MaxBytes);
             return DevelopmentOrderArchive.Parse(bytes, CurrentOrder);
+        }
+
+        // Only a genuinely replayed ledger supplied by the reviewed host
+        // is accepted here. The terminal receipt is not a journal event and
+        // never settles the unknown operation or returns its budget.
+        internal OrderAbandonment AbandonFirstModel(DevelopmentOrderOperationLedger replayed,
+            string inspectorCommit, string expectedJournalHash, string expectedDispatchHash,
+            OrderIssueObservation observed)
+        {
+            RequireOrderStorage();
+            string prefix = statePath[..^5];
+            var inputs = ReadAbandonmentInputs(prefix, issue, validatePrivateEntry!, terminal: false);
+            var claim = CurrentOrder ?? throw new InvalidOperationException("ORDER_ABANDONMENT_CLAIM");
+            OrderCheck.Require(inputs.Claim == claim && inputs.JournalHash == expectedJournalHash
+                && inputs.DispatchHash == expectedDispatchHash, "ORDER_ABANDONMENT_INSPECTION_CHANGED");
+            var recovery = DevelopmentOrderModelReconciliation.Observe(this, replayed);
+            OrderCheck.Require(replayed.Sequence == 1 && replayed.Models == 1 && replayed.Guests == 0
+                && replayed.Pending == recovery.Reservation && replayed.ReservedSeconds == recovery.Reservation.ReservedSeconds
+                && replayed.LatestCandidate is null && replayed.LatestModelCompletion is null
+                && replayed.AcceptedS01 is null && replayed.AcceptedS02 is null && replayed.AcceptedOrder is null
+                && replayed.LastOutcome is null && replayed.BudgetRevision == 0
+                && recovery.Status == OrderModelRecoveryStatus.PendingBlocked
+                && recovery.Candidate is null && recovery.Completion is null
+                && DevelopmentOrderWorkflow.Select(claim, replayed) == OrderWorkflowAction.ReconcilePending,
+                "ORDER_ABANDONMENT_REPLAY");
+            RequireOrderModelDispatch(recovery.Reservation);
+            var decision = OrderAbandonment.RequireApproval(claim, inputs.JournalHash, inputs.DispatchHash,
+                inspectorCommit, recovery.Reservation, observed);
+            var disposition = new OrderAbandonment(1, claim.JobId, claim.ArchiveHash, inputs.ClaimHash,
+                inputs.JournalHash, inputs.DispatchHash, inspectorCommit, replayed.StartedUtcTicks,
+                recovery.Reservation, decision, observed.ObservedAt);
+            RequireAbandonmentBinding(disposition, inputs);
+            WriteNew(prefix + OrderAbandonment.Suffix, OrderStorageJson.Encode(disposition, OrderAbandonment.MaxBytes));
+            OrderCheck.Require(ReadAbandonedOrder(prefix, issue, validatePrivateEntry!) == disposition,
+                "ORDER_ABANDONMENT_READBACK");
+            return disposition;
         }
 
         internal void ClaimOrder(string jobId, DevelopmentOrderApproval approval)
@@ -556,9 +672,6 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
         private string ModelDispatchPath(int sequence) =>
             journalPath + ".model-dispatch-" + sequence.ToString(CultureInfo.InvariantCulture);
 
-        private sealed record ModelDispatchReceipt(int Version, string ArchiveHash,
-            OrderOperationReservation Reservation, string InputHash);
-
         private (string Path, byte[] Bytes) BoundModelDispatch(OrderOperationReservation reservation, OrderS01Accepted? accepted)
         {
             RequireOrderStorage();
@@ -749,6 +862,8 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
 
         private void RequireOrderStorage()
         {
+            if (RegularFileExists(statePath[..^5] + OrderAbandonment.Suffix))
+                throw new InvalidOperationException("ORDER_ABANDONED");
             _ = RequireArchivedOrder();
             if (validatePrivateEntry is null)
                 throw new InvalidOperationException("Private order journal policy required.");

@@ -15,8 +15,15 @@ internal static class Program
             return await PairAcceptanceEntry.RunAsync(args);
 
         // Inspect only the historical, interrupted Issue #73 acceptance.
-        if (args.Length == 5 && args[0] == "pair-acceptance-73-inspect")
-            return await PersistenceBridgeProbe.InspectInterruptedPairAsync(args[1], args[2], args[3], args[4]);
+        if (args.Length == 5 && args[0] is "pair-acceptance-73-inspect" or "pair-acceptance-73-abandon")
+            return await PersistenceBridgeProbe.InspectInterruptedPairAsync(args[1], args[2], args[3], args[4],
+                abandon: args[0] == "pair-acceptance-73-abandon");
+
+        if (args.Length == 1 && args[0] == "order-abandonment-self-test")
+        {
+            await PersistenceBridgeProbe.SelfTestAbandonmentAsync();
+            return 0;
+        }
 
         // Focused offline preflight: real SDK over in-memory HTTP fixtures only.
         if (args.Length == 1 && args[0] == "reserved-model-response-self-test")
@@ -190,6 +197,7 @@ internal static class Program
         if (args.Length != 0)
             return 2;
         PairAcceptanceProfile.SelfTest();
+        await PersistenceBridgeProbe.SelfTestAbandonmentAsync();
         string fixture = Path.Combine(Path.GetTempPath(), Prefix + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(fixture);
         try

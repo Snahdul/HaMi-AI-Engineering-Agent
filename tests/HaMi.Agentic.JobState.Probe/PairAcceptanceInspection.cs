@@ -6,9 +6,11 @@ internal static partial class PersistenceBridgeProbe
 {
     // One bounded diagnostic for the historical S01 interruption. The
     // original journal is never opened by the read/write Akka provider.
-    // No current approval, model credential, dispatch or mutation command.
+    // Inspection needs no current approval or credentials. Abandonment
+    // additionally requires the exact authenticated owner decision; neither
+    // path has a model credential or a model/guest dispatch command.
     internal static async Task<int> InspectInterruptedPairAsync(string hostRepository,
-        string baselineRepository, string inspectorCommit, string jobId)
+        string baselineRepository, string inspectorCommit, string jobId, bool abandon = false)
     {
         if (!OperatingSystem.IsWindows())
             throw new PlatformNotSupportedException("Pair acceptance inspection requires HaMi11.");
@@ -105,6 +107,21 @@ internal static partial class PersistenceBridgeProbe
         Console.WriteLine(FormattableString.Invariant(
             $"ACCEPTANCE_INSPECTED: job={jobId}; stage={current.Stage}; sequence={ledger.Sequence}; models={ledger.Models}; guests={ledger.Guests}; charged={ledger.ReservedSeconds}; recovery={observation.Status}; action={DevelopmentOrderWorkflow.Select(claim, ledger)}; start={ledger.StartedUtcTicks}; archive={claim.ArchiveHash}; journal={journalHash}; dispatch={dispatchHash}"));
         Console.WriteLine("PASS: original claim, archive, journal and dispatch bytes unchanged; snapshot retained privately.");
+        if (abandon)
+        {
+            // Bind the new decision to the already observed historical bytes
+            // and the exact reviewed abandonment executable.
+            OrderCheck.Require(journalHash == "C29904A4D9B34B5B8BFC892BD90E13FF5908B5EE9366C4B6048B66793F0A3388"
+                && dispatchHash == "630724B25F5AC514ED2852214475F3DF32395A8E6BEFCF868F5DCBF41B169A7D",
+                "ACCEPTANCE_ABANDONMENT_HISTORICAL_PROOF");
+            using var backend = store.AcquireSandboxBackend();
+            using var gateway = new GitHubIssueGateway();
+            var observed = await gateway.ObserveOrderAsync(PairAcceptanceProfile.IssueNumber, CancellationToken.None);
+            var disposition = owner.AbandonFirstModel(ledger, inspectorCommit, journalHash, dispatchHash, observed);
+            Console.WriteLine(FormattableString.Invariant(
+                $"ACCEPTANCE_ABANDONED: job={disposition.JobId}; modelEffect=unknown; charged={disposition.Reservation.ReservedSeconds}; approval={disposition.Approval.Id}"));
+        }
+
         return 0;
     }
 }
