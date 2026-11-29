@@ -78,7 +78,7 @@ internal sealed record DevelopmentOrderOperationLedger(
     OrderCandidateCheckpoint? LatestCandidate = null, OrderGuestOutcome? LatestGuestOutcome = null,
     OrderOperationReservation? LatestModelReservation = null, OrderOperationCompletion? LatestModelCompletion = null,
     OrderSoftStop? SoftStop = null, OrderS01Accepted? AcceptedS01 = null, OrderS02Accepted? AcceptedS02 = null,
-    OrderAccepted? AcceptedOrder = null)
+    OrderAccepted? AcceptedOrder = null, OrderImportedS01? ImportedS01 = null)
 {
     internal int Models => S01Models + S02Models;
     internal int Guests => S01Guests + S02Guests + FinalGuests;
@@ -104,6 +104,21 @@ internal sealed record DevelopmentOrderOperationLedger(
             PolicyHash = policy.Sha256,
             FinalReserveSeconds = policy.FinalVerificationSeconds
         };
+    }
+
+    internal DevelopmentOrderOperationLedger ImportS01(DevelopmentOrderClaim claim, OrderImportedS01 imported)
+    {
+        var limits = CurrentLimits ?? throw new InvalidOperationException("Order budget missing.");
+        imported.RequireBinding(claim);
+        OrderCheck.Require(FailedPairImport.IsCorrectionBudget(limits) && ArchiveHash == claim.ArchiveHash
+            && PolicyHash == claim.Binding.PolicyHash && FinalReserveSeconds == 420
+            && StartedUtcTicks > 0 && this == new DevelopmentOrderOperationLedger(
+                StartedUtcTicks: StartedUtcTicks, LastUtcTicks: StartedUtcTicks, CurrentLimits: limits,
+                ArchiveHash: ArchiveHash, PolicyHash: PolicyHash, FinalReserveSeconds: FinalReserveSeconds),
+            "ORDER_IMPORTED_S01_STATE");
+        OrderCheck.Require(Remaining(limits, imported.ObservedUtcTicks).Ticks
+            >= (long)FailedPairImport.MinimumSeconds * TimeSpan.TicksPerSecond, "ORDER_IMPORTED_S01_TIME");
+        return this with { ImportedS01 = imported, LastUtcTicks = imported.ObservedUtcTicks };
     }
 
     internal OrderOperationReservation Propose(string jobId, string step, string kind, int seconds, long now,
@@ -499,6 +514,16 @@ internal sealed record DevelopmentOrderOperationLedger(
 
     internal static OrderExecutionStart DecodeStart(string evt) =>
         OrderStorageJson.Decode<OrderExecutionStart>(EventBytes(evt, "start-v1:"), EventMaxBytes);
+
+    internal static string EncodeImportedS01(OrderImportedS01 imported) =>
+        "s01-imported-v1:" + Encoding.UTF8.GetString(OrderStorageJson.Encode(imported, EventMaxBytes));
+
+    internal static OrderImportedS01 DecodeImportedS01(string evt)
+    {
+        var imported = OrderStorageJson.Decode<OrderImportedS01>(EventBytes(evt, "s01-imported-v1:"), EventMaxBytes);
+        OrderCheck.Require(EncodeImportedS01(imported) == evt, "ORDER_IMPORTED_S01_CANONICAL");
+        return imported;
+    }
 
     internal static string EncodeReservation(OrderOperationReservation reservation) =>
         "reserve-v4:" + Encoding.UTF8.GetString(OrderStorageJson.Encode(reservation, EventMaxBytes));

@@ -51,3 +51,45 @@ internal sealed record FailedPairImport(int Version, string SuccessorJob, string
             disposition.ReservedSeconds, disposition.Approval.Id, calculator);
     }
 }
+
+// A distinct journal event: the historical S01 was accepted in another
+// order. EvidenceHash identifies the protected successor import envelope.
+internal sealed record OrderImportedS01(int Version, string JobId, string ArchiveHash, string OrderHash,
+    string EvidenceHash, string SourceJob, string SourceArchive, string SourceEvidence,
+    string SourceDisposition, string CalculatorHash, int HistoricalCharge, long SourceApproval, long ObservedUtcTicks)
+{
+    internal static OrderImportedS01 Observe(DevelopmentJobStateStore.Lease owner, string evidenceHash,
+        FailedPairHandover source, long now)
+    {
+        var claim = owner.CurrentOrder ?? throw new InvalidOperationException("Order claim missing.");
+        var imported = owner.RequireImportedCalculator(evidenceHash, source);
+        var evt = new OrderImportedS01(1, claim.JobId, claim.ArchiveHash, claim.Binding.OrderHash,
+            evidenceHash, imported.SourceJob, imported.SourceArchive, imported.SourceEvidence,
+            imported.SourceDisposition, imported.CalculatorHash, imported.HistoricalCharge,
+            imported.SourceApproval, now);
+        evt.RequireBinding(claim);
+        return evt;
+    }
+
+    internal void RequireBinding(DevelopmentOrderClaim claim)
+    {
+        OrderCheck.Require(Version == 1 && JobId == claim.JobId && ArchiveHash == claim.ArchiveHash
+            && OrderHash == claim.Binding.OrderHash && OrderCheck.Hash(EvidenceHash)
+            && claim.Binding.IssueNumber > FailedPairDisposition.Issue
+            && claim.Binding.BaseCommit == FailedPairImport.BaselineCommit
+            && JobId != SourceJob && SourceJob == FailedPairDisposition.HistoricalJob
+            && SourceArchive == FailedPairDisposition.HistoricalArchive
+            && SourceEvidence == FailedPairDisposition.HistoricalEvidence
+            && SourceDisposition == FailedPairDisposition.HistoricalDisposition
+            && CalculatorHash == FailedPairDisposition.HistoricalCalculator
+            && HistoricalCharge == FailedPairDisposition.HistoricalCharge
+            && SourceApproval == 7255565818 && ObservedUtcTicks > 0
+            && ObservedUtcTicks <= DateTime.MaxValue.Ticks, "ORDER_IMPORTED_S01_BINDING");
+    }
+
+    // Replay is pure; the command boundary must compare actual protected
+    // evidence again before exposing the recovered state for further work.
+    internal void RequireEvidence(DevelopmentJobStateStore.Lease owner, FailedPairHandover source) =>
+        OrderCheck.Require(this == Observe(owner, EvidenceHash, source, ObservedUtcTicks),
+            "ORDER_IMPORTED_S01_EVIDENCE");
+}

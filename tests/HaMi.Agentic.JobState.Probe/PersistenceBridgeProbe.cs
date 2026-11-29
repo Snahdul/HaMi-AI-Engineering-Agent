@@ -4613,6 +4613,7 @@ internal static partial class PersistenceBridgeProbe
 
     private sealed record ReadState;
     private sealed record Advance(string Event);
+    private sealed record ImportCalculator(string EvidenceHash, long ObservedUtcTicks);
     private sealed record Admit(OrderOperationReservation Request);
     private sealed record AcceptCalculator;
     private sealed record AdmitFormatter(OrderOperationReservation Request);
@@ -4715,7 +4716,7 @@ internal static partial class PersistenceBridgeProbe
             OrderOperationLimits limits, DevelopmentOrderBudgetPolicy policy, DevelopmentJobStateStore.Lease owner,
             bool modelScenario, bool softScenario, bool calculatorScenario, string root,
             PairAcceptanceProfile? acceptance = null, string? baselineRepository = null,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default, FailedPairHandover? importSource = null)
         {
             this.acceptance = acceptance;
             if (acceptance is not null)
@@ -4738,6 +4739,74 @@ internal static partial class PersistenceBridgeProbe
             this.archive = archive;
             this.limits = limits;
             this.policy = policy;
+            bool correction = FailedPairImport.IsCorrectionBudget(limits);
+            OrderCheck.Require(correction == (importSource is not null), "ORDER_IMPORTED_S01_ACTOR_MODE");
+            if (importSource is not null)
+            {
+                // Same persistent actor and claim identity; this bounded mode
+                // registers no reservation, generation or guest commands.
+                OrderCheck.Require(acceptance is null && !modelScenario && !softScenario && !calculatorScenario
+                    && archive.Binding == claim.Binding && archive.EffectiveLimits == limits
+                    && policy.Sha256 == claim.Binding.PolicyHash, "ORDER_IMPORTED_S01_ACTOR_PROFILE");
+                Recover<string>(evt => state = Next(state, evt));
+                Recover<RecoveryCompleted>(_ => recovered = true);
+                Command<ReadState>(_ =>
+                {
+                    try
+                    {
+                        OrderCheck.Require(recovered, "ORDER_IMPORTED_S01_RECOVERY");
+                        state.Ledger.ImportedS01?.RequireEvidence(owner, importSource);
+                        Sender.Tell(state);
+                    }
+                    catch (Exception ex) when (ex is InvalidOperationException or IOException)
+                    {
+                        Sender.Tell(new Status.Failure(ex));
+                    }
+                });
+                Command<Advance>(command =>
+                {
+                    try
+                    {
+                        OrderCheck.Require(recovered && state.Stage == 0
+                            && command.Event.StartsWith("start-v1:", StringComparison.Ordinal),
+                            "ORDER_IMPORTED_S01_START_ONLY");
+                        BridgeState next = Next(state, command.Event);
+                        IActorRef reply = Sender;
+                        Persist(command.Event, _ =>
+                        {
+                            state = next;
+                            reply.Tell(state);
+                        });
+                    }
+                    catch (InvalidOperationException ex)
+                    {
+                        Sender.Tell(new Status.Failure(ex));
+                    }
+                });
+                Command<ImportCalculator>(command =>
+                {
+                    try
+                    {
+                        OrderCheck.Require(recovered && state.Stage == 1, "ORDER_IMPORTED_S01_ALREADY_RECORDED");
+                        var imported = OrderImportedS01.Observe(owner, command.EvidenceHash, importSource,
+                            command.ObservedUtcTicks);
+                        string evt = DevelopmentOrderOperationLedger.EncodeImportedS01(imported);
+                        BridgeState next = Next(state, evt);
+                        IActorRef reply = Sender;
+                        Persist(evt, _ =>
+                        {
+                            state = next;
+                            reply.Tell(state);
+                        });
+                    }
+                    catch (Exception ex) when (ex is InvalidOperationException or IOException)
+                    {
+                        Sender.Tell(new Status.Failure(ex));
+                    }
+                });
+                return;
+            }
+
             OrderGitBaseline ObserveBaseline() => acceptance is null
                 ? ObserveCalculatorBaseline(root, claim.Binding)
                 : DevelopmentWorktreeGuard.ObserveOrderBaselineAsync(baselineRepository!, claim.Binding).GetAwaiter().GetResult();
@@ -5221,6 +5290,15 @@ internal static partial class PersistenceBridgeProbe
                     Stage = 1,
                     Ledger = previous.Ledger.Start(DevelopmentOrderOperationLedger.DecodeStart(evt), claim.ArchiveHash, limits, policy)
                 };
+            if (FailedPairImport.IsCorrectionBudget(limits))
+            {
+                OrderCheck.Require(previous.Stage == 1, "ORDER_IMPORTED_S01_REPLAY_STAGE");
+                return previous with
+                {
+                    Stage = 8,
+                    Ledger = previous.Ledger.ImportS01(claim, DevelopmentOrderOperationLedger.DecodeImportedS01(evt))
+                };
+            }
             if (calculatorScenario && previous.Stage is (1 or 7 or 10 or 13))
             {
                 var request = evt.StartsWith("budget-stop-v1:", StringComparison.Ordinal)

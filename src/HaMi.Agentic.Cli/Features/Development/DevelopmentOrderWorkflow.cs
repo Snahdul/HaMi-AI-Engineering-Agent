@@ -15,7 +15,8 @@ internal enum OrderWorkflowAction
     VerifyIntegration,
     AcceptOrder,
     InspectCompletedOrder,
-    ReviewRejectedModel
+    ReviewRejectedModel,
+    ImportCalculator
 }
 
 // The replayed journal is the only workflow authority. This bounded pair
@@ -32,9 +33,22 @@ internal static class DevelopmentOrderWorkflow
             && ledger.S01Models >= 0 && ledger.S01Guests >= 0 && ledger.S02Models >= 0
             && ledger.S02Guests >= 0 && ledger.FinalGuests is >= 0 and <= 1
             && ledger.Sequence == ledger.Models + ledger.Guests, "ORDER_WORKFLOW_BINDING");
-        // The imported-predecessor contract is staged but the journal
-        // event and formatter integration are not enabled in this increment.
-        OrderCheck.Require(ledger.CurrentLimits is { S01Models: > 0, S01Guests: > 0 },
+        // Import-only projection: no reservation is enabled until S02/FINAL
+        // consume the distinct predecessor type. Never alias it to AcceptedS01.
+        if (ledger.CurrentLimits is { } limits && FailedPairImport.IsCorrectionBudget(limits))
+        {
+            var initial = new DevelopmentOrderOperationLedger(StartedUtcTicks: ledger.StartedUtcTicks,
+                LastUtcTicks: ledger.StartedUtcTicks, CurrentLimits: limits, ArchiveHash: claim.ArchiveHash,
+                PolicyHash: claim.Binding.PolicyHash, FinalReserveSeconds: 420);
+            if (ledger.ImportedS01 is { } imported)
+            {
+                OrderCheck.Require(ledger == initial.ImportS01(claim, imported), "ORDER_IMPORTED_S01_WORKFLOW");
+                return OrderWorkflowAction.GenerateFormatter;
+            }
+            OrderCheck.Require(ledger == initial, "ORDER_IMPORTED_S01_WORKFLOW");
+            return OrderWorkflowAction.ImportCalculator;
+        }
+        OrderCheck.Require(ledger.CurrentLimits is { S01Models: > 0, S01Guests: > 0 } && ledger.ImportedS01 is null,
             "ORDER_IMPORTED_PREDECESSOR_NOT_ENABLED");
         string id = claim.JobId + ":" + ledger.Sequence.ToString(CultureInfo.InvariantCulture);
         var calculator = ledger.AcceptedS01;

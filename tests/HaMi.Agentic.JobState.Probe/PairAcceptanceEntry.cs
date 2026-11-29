@@ -119,17 +119,18 @@ internal static class PairAcceptanceEntry
             string job = Guid.NewGuid().ToString("N");
             string evidenceHash;
             string evidencePath;
+            DevelopmentOrderOperationLedger journaled;
             using (var owner = store.AcquireOrder(fixtureIssue))
             {
                 owner.ClaimOrder(job, approval);
                 using (var host = await OrderJournalHost.OpenAsync(owner, first: true))
                 {
                     evidencePath = host.Database + FailedPairImport.Suffix;
+                    (evidenceHash, journaled) = await PersistenceBridgeProbe.RecordImportFixtureAsync(
+                        host, owner, root, source);
+                    Reject(() => owner.StoreImportedCalculator(source));
                     await host.StopAsync();
                 }
-
-                evidenceHash = owner.StoreImportedCalculator(source);
-                Reject(() => owner.StoreImportedCalculator(source));
             }
 
             // New store and lease; no reuse of the prior in-memory import.
@@ -146,12 +147,15 @@ internal static class PairAcceptanceEntry
                 Reject(() => owner.RequireImportedCalculator(new string('0', 64), rereadSource));
                 Reject(() => owner.RequireImportedCalculator(evidenceHash,
                     rereadSource with { CalculatorSource = new byte[390] }));
-                byte[] original = File.ReadAllBytes(evidencePath);
-                File.WriteAllBytes(evidencePath, [.. original, 0x20]);
+                using var host = await OrderJournalHost.OpenAsync(owner, first: false);
+                await PersistenceBridgeProbe.ReplayImportFixtureAsync(host, owner, root, rereadSource,
+                    journaled, evidencePath);
+                await host.StopAsync();
                 Reject(() => owner.RequireImportedCalculator(evidenceHash, rereadSource));
             }
 
             Console.WriteLine("PASS: real historical S01 persisted in isolated synthetic successor; reopened lease readback, duplicate and tamper rejection; no dispatch.");
+            Console.WriteLine("PASS: imported S01 journal ACK and actual Akka/SQLite replay; zero operations, preserved FINAL reserve, S02 selected; altered evidence and duplicate rejected; dispatch still blocked.");
         }
         finally
         {
