@@ -41,6 +41,9 @@ internal sealed class DevelopmentOrderBudgetPolicy
         // This slice cannot expand it by loading a different budget policy.
         Validate(maximums, new(4, 5, 1800, 2, 2, 2, 2, 1));
         Validate(defaults, maximums);
+        if (defaults.S01Models == 0 || maximums.S01Models == 0)
+            OrderCheck.Require(defaults == maximums && FailedPairImport.IsCorrectionBudget(defaults),
+                "ORDER_IMPORTED_PREDECESSOR_POLICY");
         int finalSeconds = Read(root, "finalVerificationSeconds");
         OrderCheck.Require(finalSeconds > 0 && finalSeconds <= defaults.Seconds, "ORDER_BUDGET_FINAL_TIME");
         // Fixture ceiling: existing reserved inspect/remove/inspect caps (30+90+30).
@@ -65,6 +68,10 @@ internal sealed class DevelopmentOrderBudgetPolicy
             Optional(steps[1], "maxSandboxRuns", Defaults.S02Guests),
             Optional(root.GetProperty("finalVerification"), "maxSandboxRuns", Defaults.FinalGuests));
         ValidateEffective(result);
+        OrderCheck.Require(order.ImportsAcceptedCalculator == (result.S01Models == 0)
+            && (result.S01Models != 0 || Defaults == Maximums && result == Defaults
+                && FailedPairImport.IsCorrectionBudget(result) && FinalVerificationSeconds == 420
+                && SafetyReserveSeconds == 150), "ORDER_IMPORTED_PREDECESSOR_POLICY");
         return result;
     }
 
@@ -107,8 +114,9 @@ internal sealed class DevelopmentOrderBudgetPolicy
         OrderCheck.Require(value.Models > 0 && value.Models <= maximum.Models
             && value.Guests > 0 && value.Guests <= maximum.Guests
             && value.Seconds > 0 && value.Seconds <= maximum.Seconds
-            && value.S01Models > 0 && value.S01Models <= maximum.S01Models
-            && value.S01Guests > 0 && value.S01Guests <= maximum.S01Guests
+            && value.S01Models >= 0 && value.S01Models <= maximum.S01Models
+            && value.S01Guests >= 0 && value.S01Guests <= maximum.S01Guests
+            && (value.S01Models > 0 && value.S01Guests > 0 || FailedPairImport.IsCorrectionBudget(value))
             && value.S02Models > 0 && value.S02Models <= maximum.S02Models
             && value.S02Guests > 0 && value.S02Guests <= maximum.S02Guests
             && value.FinalGuests == 1 && value.FinalGuests <= maximum.FinalGuests,

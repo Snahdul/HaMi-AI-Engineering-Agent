@@ -21,6 +21,7 @@ internal sealed record FailedPairDisposition(int Version, string JobId, string A
     internal const string HistoricalRun = "b302f4752039a450729920f7f9cb0948";
     internal const long HistoricalStart = 639315450359186633L;
     internal const int HistoricalCharge = 1020;
+    internal const string HistoricalDisposition = "A8F49E175F0C9CD574FB2C236105F781A0B1FB00AD89DD1CC927907FD04D740F";
 
     // Same canonical digest as the reviewed read-only inspector.
     internal static string HashEvidence(IReadOnlyDictionary<string, byte[]> evidence) =>

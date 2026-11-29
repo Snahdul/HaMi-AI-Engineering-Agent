@@ -17,6 +17,9 @@ internal static class Program
         if (args.Length == 3 && args[0] == "pair-acceptance-74-handover")
             return await PairAcceptanceEntry.InspectHandoverAsync(args[1], args[2]);
 
+        if (args.Length == 3 && args[0] == "pair-acceptance-74-import-self-test")
+            return await PairAcceptanceEntry.TestImportStorageAsync(args[1], args[2]);
+
         // Inspect only the historical, interrupted Issue #73 acceptance.
         if (args.Length == 5 && args[0] is "pair-acceptance-73-inspect" or "pair-acceptance-73-abandon")
             return await PersistenceBridgeProbe.InspectInterruptedPairAsync(args[1], args[2], args[3], args[4],

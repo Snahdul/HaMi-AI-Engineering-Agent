@@ -117,6 +117,50 @@
     "contractId": {
       "const": "sandbox-pair"
     },
+    "acceptedPredecessor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "issueNumber",
+        "jobId",
+        "archiveHash",
+        "evidenceHash",
+        "dispositionHash",
+        "calculatorHash",
+        "byteCount",
+        "reservedSeconds",
+        "approvalCommentId"
+      ],
+      "properties": {
+        "issueNumber": {
+          "const": 74
+        },
+        "jobId": {
+          "const": "00565f56e7a24728bfe4866273a5d6ab"
+        },
+        "archiveHash": {
+          "const": "616FD2DC5A862E98F73C8DF2E184F9511DB971714C42851218F4B1FD1B8BA2D4"
+        },
+        "evidenceHash": {
+          "const": "6B0373123E8652AD1F1ED25AEE6F4274B80148F5BB5E550712256EC6B3353E93"
+        },
+        "dispositionHash": {
+          "const": "A8F49E175F0C9CD574FB2C236105F781A0B1FB00AD89DD1CC927907FD04D740F"
+        },
+        "calculatorHash": {
+          "const": "0BE8565E821C90C5BEB74C7CA8ED07030E38F9F8B481F0C5F85E5497FC7A6C69"
+        },
+        "byteCount": {
+          "const": 390
+        },
+        "reservedSeconds": {
+          "const": 1020
+        },
+        "approvalCommentId": {
+          "const": "7255565818"
+        }
+      }
+    },
     "limits": {
       "type": "object",
       "additionalProperties": false,
@@ -281,12 +325,12 @@
           },
           "maxModelCalls": {
             "type": "integer",
-            "minimum": 1,
+            "minimum": 0,
             "maximum": 2
           },
           "maxSandboxRuns": {
             "type": "integer",
-            "minimum": 1,
+            "minimum": 0,
             "maximum": 2
           }
         }

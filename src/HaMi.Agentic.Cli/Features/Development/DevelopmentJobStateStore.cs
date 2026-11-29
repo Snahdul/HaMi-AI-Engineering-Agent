@@ -182,6 +182,8 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
         var disposition = ReadFailedPairDisposition(prefix, FailedPairDisposition.Issue,
             validatePrivateEntry, out var files, out byte[] receipt);
         disposition.RequireHandoverIdentity();
+        OrderCheck.Require(DevelopmentJobState.Hash(receipt) == FailedPairDisposition.HistoricalDisposition,
+            "ORDER_PAIR_HANDOVER_RECEIPT_HASH");
         byte[] source = files["issue-74.order.db.candidate-1"];
         disposition.RequireHandoverCalculator(source);
         return new FailedPairHandover(disposition, DevelopmentJobState.Hash(receipt), source);
@@ -558,7 +560,7 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
 
         private bool JournalFilesExist() =>
             new[] { journalPath, journalPath + "-journal", journalPath + "-wal", journalPath + "-shm",
-                ArtifactPath("S01"), ArtifactPath("S02") }.Any(RegularFileExists)
+                ArtifactPath("S01"), ArtifactPath("S02"), journalPath + FailedPairImport.Suffix }.Any(RegularFileExists)
             || Enumerable.Range(1, OrderCandidateCheckpoint.MaxSequence)
                 .Any(sequence => RegularFileExists(CandidatePath(sequence)) || RegularFileExists(OperationEvidencePath(sequence))
                     || RegularFileExists(GuestReportPath(sequence)) || RegularFileExists(SnapshotManifestPath(sequence))
@@ -672,6 +674,38 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
             byte[] bytes = DevelopmentJobEvidence.ReadBoundedFile(path, 64 * 1024);
             OrderCheck.Require(DevelopmentJobState.Hash(bytes) == hash, "ORDER_ARTIFACT_HASH");
             return bytes;
+        }
+
+        // Evidence only. A future journal import event must separately
+        // acknowledge these bytes; neither this file nor its existence is acceptance.
+        internal string StoreImportedCalculator(FailedPairHandover source)
+        {
+            RequireOrderStorage();
+            var claim = CurrentOrder ?? throw new InvalidOperationException("Order claim missing.");
+            var archive = RequireArchivedOrder();
+            _ = RequireOrderJournal();
+            var import = FailedPairImport.Create(claim, archive, source);
+            byte[] encoded = OrderStorageJson.Encode(import, FailedPairImport.MaxBytes);
+            WriteNew(journalPath + FailedPairImport.Suffix, encoded);
+            string hash = DevelopmentJobState.Hash(encoded);
+            _ = RequireImportedCalculator(hash, source);
+            return hash;
+        }
+
+        internal FailedPairImport RequireImportedCalculator(string expectedHash, FailedPairHandover source)
+        {
+            RequireOrderStorage();
+            var claim = CurrentOrder ?? throw new InvalidOperationException("Order claim missing.");
+            string path = journalPath + FailedPairImport.Suffix;
+            OrderCheck.Require(RegularFileExists(path) && OrderCheck.Hash(expectedHash),
+                "ORDER_IMPORTED_PREDECESSOR_MISSING");
+            validatePrivateEntry!(path, false);
+            byte[] actual = DevelopmentJobEvidence.ReadBoundedFile(path, FailedPairImport.MaxBytes);
+            var expected = FailedPairImport.Create(claim, RequireArchivedOrder(), source);
+            OrderCheck.Require(DevelopmentJobState.Hash(actual) == expectedHash
+                && actual.AsSpan().SequenceEqual(OrderStorageJson.Encode(expected, FailedPairImport.MaxBytes)),
+                "ORDER_IMPORTED_PREDECESSOR_BYTES");
+            return expected;
         }
 
         private string CandidatePath(int sequence)

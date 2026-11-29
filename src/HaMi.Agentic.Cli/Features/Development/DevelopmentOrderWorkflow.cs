@@ -32,6 +32,10 @@ internal static class DevelopmentOrderWorkflow
             && ledger.S01Models >= 0 && ledger.S01Guests >= 0 && ledger.S02Models >= 0
             && ledger.S02Guests >= 0 && ledger.FinalGuests is >= 0 and <= 1
             && ledger.Sequence == ledger.Models + ledger.Guests, "ORDER_WORKFLOW_BINDING");
+        // The imported-predecessor contract is staged but the journal
+        // event and formatter integration are not enabled in this increment.
+        OrderCheck.Require(ledger.CurrentLimits is { S01Models: > 0, S01Guests: > 0 },
+            "ORDER_IMPORTED_PREDECESSOR_NOT_ENABLED");
         string id = claim.JobId + ":" + ledger.Sequence.ToString(CultureInfo.InvariantCulture);
         var calculator = ledger.AcceptedS01;
         var pair = ledger.AcceptedS02;

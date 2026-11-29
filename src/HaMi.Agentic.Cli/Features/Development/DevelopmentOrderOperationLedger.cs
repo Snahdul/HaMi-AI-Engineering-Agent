@@ -145,6 +145,8 @@ internal sealed record DevelopmentOrderOperationLedger(
     // eligible operation that cannot fit may produce the durable stop event.
     internal string? BudgetDenial(string jobId, OrderOperationLimits limits, OrderOperationReservation reservation)
     {
+        OrderCheck.Require(limits is { S01Models: > 0, S01Guests: > 0 },
+            "ORDER_IMPORTED_PREDECESSOR_NOT_ENABLED");
         OrderCheck.Require(AcceptedOrder is null, "ORDER_ALREADY_ACCEPTED");
         OrderCheck.Require(Pending is null, "ORDER_OPERATION_PENDING");
         OrderCheck.Require(reservation.Version == 4

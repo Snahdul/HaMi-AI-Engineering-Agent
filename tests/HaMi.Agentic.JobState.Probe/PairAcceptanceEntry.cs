@@ -81,6 +81,93 @@ internal static class PairAcceptanceEntry
         return 0;
     }
 
+    // Explicit HaMi11-only storage proof with real historical bytes and a
+    // disposable synthetic successor. Never writes the account order registry.
+    internal static async Task<int> TestImportStorageAsync(string hostRepository, string hostCommit)
+    {
+        hostRepository = Path.GetFullPath(hostRepository);
+        await RequireHostAsync(hostRepository, hostCommit);
+        var accountStore = DevelopmentJobStateRoot.Open(hostRepository, null);
+        var source = accountStore.RequireFailedPairHandover();
+        string sample = File.ReadAllText(Path.Combine(hostRepository, "samples", "DevelopmentOrder", "pair-order.json"));
+        var plan = DevelopmentOrderTests.CorrectionFixture(sample);
+        const int fixtureIssue = 900001;
+        const string fixtureTitle = "[Synthetic] Historical calculator import storage only";
+        plan["issueNumber"] = fixtureIssue;
+        plan["title"] = fixtureTitle;
+        byte[] body = System.Text.Encoding.UTF8.GetBytes(
+            "\x60\x60\x60hami-order-json\n" + plan.ToJsonString() + "\n\x60\x60\x60\n");
+        var order = DevelopmentOrder.ParseIssueBody(body);
+        var policy = DevelopmentOrderTests.CorrectionPolicy();
+        var profile = new OrderReviewedProfile(GitHubIssueGateway.Repository, 55017501, "Snahdul",
+            FailedPairImport.BaselineCommit,
+            "5D9C0D4C46FB32F599FE7099108AC32D5383CEBEBC3E7A6F8D5848EB2A08CBFE",
+            "AF9D146D246A9B27067891302BF0424943F3CED2F9B3C509B9A2EE942893D065",
+            policy.Sha256, "01534C05F2AF110A2D566EDC7732882C913C602A9016449AD17BAF75BC4284A6",
+            "A55F72DABF44FF7077D2A71937050F13A2C3105D66C677BBDCF65858593765FD");
+        // Synthetic authority exists ONLY inside the private temporary fixture.
+        var time = DateTimeOffset.UtcNow;
+        var comment = new OrderCommentObservation(1, profile.OwnerId, profile.OwnerLogin,
+            $"HaMi-Order-Approval: v1 1 {order.Sha256} {profile.BaseCommit}", time, time);
+        var observed = new OrderIssueObservation(profile.Repository, fixtureIssue, fixtureIssue, fixtureTitle,
+            profile.OwnerId, profile.OwnerLogin, true, true, body, time, true, [comment]);
+        var approval = DevelopmentOrderApproval.Observe(observed, profile, policy);
+        string root = Path.Combine(Path.GetTempPath(), "hami-job-probe-" + Guid.NewGuid().ToString("N"));
+        var store = DevelopmentJobStateRoot.OpenOrderProbeFixture(root, create: true);
+        try
+        {
+            string job = Guid.NewGuid().ToString("N");
+            string evidenceHash;
+            string evidencePath;
+            using (var owner = store.AcquireOrder(fixtureIssue))
+            {
+                owner.ClaimOrder(job, approval);
+                using (var host = await OrderJournalHost.OpenAsync(owner, first: true))
+                {
+                    evidencePath = host.Database + FailedPairImport.Suffix;
+                    await host.StopAsync();
+                }
+
+                evidenceHash = owner.StoreImportedCalculator(source);
+                Reject(() => owner.StoreImportedCalculator(source));
+            }
+
+            // New store and lease; no reuse of the prior in-memory import.
+            store = DevelopmentJobStateRoot.OpenOrderProbeFixture(root, create: false);
+            using (var owner = store.AcquireOrder(fixtureIssue))
+            {
+                var rereadSource = accountStore.RequireFailedPairHandover();
+                var imported = owner.RequireImportedCalculator(evidenceHash, rereadSource);
+                OrderCheck.Require(imported.SuccessorJob == job
+                    && imported.SourceJob == FailedPairDisposition.HistoricalJob
+                    && imported.HistoricalCharge == FailedPairDisposition.HistoricalCharge
+                    && imported.Calculator.AsSpan().SequenceEqual(rereadSource.CalculatorSource.Span),
+                    "ORDER_IMPORTED_PREDECESSOR_FIXTURE");
+                Reject(() => owner.RequireImportedCalculator(new string('0', 64), rereadSource));
+                Reject(() => owner.RequireImportedCalculator(evidenceHash,
+                    rereadSource with { CalculatorSource = new byte[390] }));
+                byte[] original = File.ReadAllBytes(evidencePath);
+                File.WriteAllBytes(evidencePath, [.. original, 0x20]);
+                Reject(() => owner.RequireImportedCalculator(evidenceHash, rereadSource));
+            }
+
+            Console.WriteLine("PASS: real historical S01 persisted in isolated synthetic successor; reopened lease readback, duplicate and tamper rejection; no dispatch.");
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+
+        return 0;
+
+        static void Reject(Action action)
+        {
+            try { action(); }
+            catch (Exception ex) when (ex is InvalidOperationException or IOException) { return; }
+            throw new InvalidOperationException("Invalid import storage operation accepted.");
+        }
+    }
+
     internal static async Task<int> RunAsync(string[] args)
     {
         bool first = args[0] == "pair-acceptance-74-start";
