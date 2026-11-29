@@ -475,7 +475,8 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
             || Enumerable.Range(1, OrderCandidateCheckpoint.MaxSequence)
                 .Any(sequence => RegularFileExists(CandidatePath(sequence)) || RegularFileExists(OperationEvidencePath(sequence))
                     || RegularFileExists(GuestReportPath(sequence)) || RegularFileExists(SnapshotManifestPath(sequence))
-                    || RegularFileExists(GuestDispatchPath(sequence)) || RegularFileExists(ModelDispatchPath(sequence)));
+                    || RegularFileExists(GuestDispatchPath(sequence)) || RegularFileExists(ModelDispatchPath(sequence))
+                    || RegularFileExists(journalPath + ".guest-failure-" + sequence.ToString(CultureInfo.InvariantCulture)));
 
         // Fixed, host-owned path; only the same lease that made the claim
         // can initialize an empty file. Never recreate a missing journal.
@@ -502,6 +503,36 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
             if (!header.SequenceEqual("SQLite format 3\0"u8))
                 throw new InvalidOperationException("Order journal header rejected.");
             return journalPath;
+        }
+
+        // Diagnostic snapshot of the exact historical two-step layout.
+        // Must be called under the original issue lease; never opens SQLite
+        // read/write, repairs an artifact, or confers dispatch authority.
+        internal Dictionary<string, byte[]> ReadInterruptedPairSnapshot()
+        {
+            RequireOrderStorage();
+            string database = RequireOrderJournal();
+            string root = Path.GetDirectoryName(database)!;
+            string name = Path.GetFileName(statePath)[..^5];
+            string[] suffixes = [".json", ".order-approval", ".order.db",
+                ".order.db.candidate-1", ".order.db.evidence-1", ".order.db.model-dispatch-1",
+                ".order.db.snapshot-2", ".order.db.guest-dispatch-2", ".order.db.guest-report-2",
+                ".order.db.candidate-3", ".order.db.evidence-3", ".order.db.model-dispatch-3",
+                ".order.db.snapshot-4", ".order.db.guest-dispatch-4"];
+            var names = suffixes.Select(suffix => name + suffix).ToArray();
+            OrderCheck.Require(Directory.EnumerateFileSystemEntries(root, name + ".*")
+                .Select(Path.GetFileName).ToHashSet(StringComparer.Ordinal)
+                .SetEquals([.. names, name + ".lock"]), "ORDER_PAIR_INSPECTION_SCOPE");
+            var snapshot = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+            foreach (string file in names)
+            {
+                string path = Path.Combine(root, file);
+                OrderCheck.Require(RegularFileExists(path), "ORDER_PAIR_INSPECTION_FILE");
+                validatePrivateEntry!(path, false);
+                snapshot.Add(file, DevelopmentJobEvidence.ReadBoundedFile(path, 1024 * 1024));
+            }
+
+            return snapshot;
         }
 
         internal void ValidateOrderJournalFiles()

@@ -19,6 +19,9 @@ internal static class Program
             return await PersistenceBridgeProbe.InspectInterruptedPairAsync(args[1], args[2], args[3], args[4],
                 abandon: args[0] == "pair-acceptance-73-abandon");
 
+        if (args.Length == 5 && args[0] == "pair-acceptance-74-inspect")
+            return await PersistenceBridgeProbe.InspectFailedFormatterAsync(args[1], args[2], args[3], args[4]);
+
         if (args.Length == 1 && args[0] == "pair-acceptance-profile-self-test")
         {
             PairAcceptanceProfile.SelfTest();
