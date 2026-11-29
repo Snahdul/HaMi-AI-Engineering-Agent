@@ -8,7 +8,7 @@ internal static partial class PersistenceBridgeProbe
     // Copy the original protected evidence under its exclusive issue lease.
     // Replay on a private copy; never adopt the old raw report as completion.
     internal static async Task<int> InspectFailedFormatterAsync(string hostRepository,
-        string baselineRepository, string inspectorCommit, string jobId)
+        string baselineRepository, string inspectorCommit, string jobId, bool abandon = false)
     {
         if (!OperatingSystem.IsWindows())
             throw new PlatformNotSupportedException("Pair acceptance inspection requires HaMi11.");
@@ -112,19 +112,32 @@ internal static partial class PersistenceBridgeProbe
         byte[] raw = DevelopmentJobEvidence.ReadBoundedFile(rawPath, DevelopmentOrderGuestReconciliation.MaxReportBytes);
         var failure = DevelopmentOrderGuestReconciliation.ClassifyFailure(reservation, raw);
         OrderCheck.Require(failure == GuestFailureKind.ExecutionNonzero, "ACCEPTANCE_INSPECTION_DIAGNOSTIC");
-        using (var backend = owner.AcquireOrderSandboxBackend())
-            await DevelopmentSandboxRunner.RequireRemovedAsync(formatterRun);
+        using var backend = owner.AcquireOrderSandboxBackend();
+        await DevelopmentSandboxRunner.RequireRemovedAsync(formatterRun);
 
         var final = owner.ReadInterruptedPairSnapshot();
         OrderCheck.Require(final.Count == original.Count && original.All(file =>
             final.TryGetValue(file.Key, out byte[]? bytes) && bytes.AsSpan().SequenceEqual(file.Value)),
             "ACCEPTANCE_INSPECTION_ORIGINAL_CHANGED");
-        string evidenceHash = DevelopmentJobState.Hash(OrderStorageJson.Encode(original.OrderBy(file => file.Key, StringComparer.Ordinal)
-            .Select(file => new { Name = file.Key, Hash = DevelopmentJobState.Hash(file.Value) }).ToArray(), 32 * 1024));
+        string evidenceHash = FailedPairDisposition.HashEvidence(original);
 
         Console.WriteLine(FormattableString.Invariant(
             $"ACCEPTANCE_FAILED_PAIR_INSPECTED: job={jobId}; stage={current.Stage}; sequence={ledger.Sequence}; models={ledger.Models}; guests={ledger.Guests}; charged={ledger.ReservedSeconds}; action={DevelopmentOrderWorkflow.Select(claim, ledger)}; start={ledger.StartedUtcTicks}; archive={claim.ArchiveHash}; evidence={evidenceHash}; calculator={accepted.Candidate.ArtifactHash}; formatter={formatterCandidate.ArtifactHash}; journal={DevelopmentJobState.Hash(original["issue-74.order.db"])}; dispatch={DevelopmentJobState.Hash(original["issue-74.order.db.guest-dispatch-4"])}; diagnostic={DevelopmentJobState.Hash(raw)}"));
         Console.WriteLine("PASS: original protected evidence unchanged; S01 acceptance revalidated; S02 guest absent; raw report diagnostic only; no completion or dispatch.");
+        if (abandon)
+        {
+            using var gateway = new GitHubIssueGateway();
+            var authority = await gateway.ObserveOrderAsync(issue, CancellationToken.None);
+            // The backend lock remains held; both guest absences are
+            // independently observed again immediately before disposition.
+            await DevelopmentSandboxRunner.RequireRemovedAsync(calculatorOutcome.RunId);
+            await DevelopmentSandboxRunner.RequireRemovedAsync(formatterRun);
+            var disposition = owner.AbandonFailedPair(ledger, inspectorCommit, evidenceHash,
+                DevelopmentJobState.Hash(raw), authority);
+            Console.WriteLine(FormattableString.Invariant(
+                $"ACCEPTANCE_FAILED_PAIR_ABANDONED: job={disposition.JobId}; guestEffect=unconfirmed; charged={disposition.ReservedSeconds}; calculator={disposition.CalculatorHash}; approval={disposition.Approval.Id}"));
+        }
+
         return 0;
     }
 }

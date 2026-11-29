@@ -132,6 +132,30 @@ internal static partial class PersistenceBridgeProbe
             {
                 File.Move(savedMarker, marker);
             }
+            // A second or forged terminal marker cannot release the registry.
+            // These are disposable fixture files, never real account claims.
+            string pairMarker = Path.Combine(root, "issue-" + Issue.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                + FailedPairDisposition.Suffix);
+            File.WriteAllBytes(pairMarker, [1]);
+            try
+            {
+                Reject(() => store.RequireAcceptanceBackendIdle(Issue + 1));
+                File.Move(marker, savedMarker);
+                try
+                {
+                    Reject(() => store.RequireAcceptanceBackendIdle(Issue + 1));
+                    Reject(() => { using var forbidden = store.AcquireOrder(Issue); });
+                }
+                finally
+                {
+                    File.Move(savedMarker, marker);
+                }
+            }
+            finally
+            {
+                File.Delete(pairMarker);
+            }
+
             string unexpected = journal + ".guest-dispatch-2";
             File.WriteAllBytes(unexpected, [1]);
             Reject(() => store.RequireAcceptanceBackendIdle(Issue + 1));

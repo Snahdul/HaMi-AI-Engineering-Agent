@@ -107,7 +107,10 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
             if (suffix == ".lock")
                 continue;
             string prefix = Path.Combine(root, "issue-" + issue.ToString(CultureInfo.InvariantCulture));
-            if (RegularFileExists(prefix + OrderAbandonment.Suffix))
+            bool firstAbandoned = RegularFileExists(prefix + OrderAbandonment.Suffix);
+            bool pairAbandoned = RegularFileExists(prefix + FailedPairDisposition.Suffix);
+            OrderCheck.Require(!(firstAbandoned && pairAbandoned), "ORDER_ABANDONMENT_CONFLICT");
+            if (firstAbandoned || pairAbandoned)
             {
                 if (abandoned.Add(issue))
                 {
@@ -118,7 +121,10 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
                     validatePrivateEntry!(lockPath, false);
                     using var historical = new FileStream(lockPath, FileMode.Open,
                         FileAccess.ReadWrite, FileShare.None);
-                    _ = ReadAbandonedOrder(prefix, issue, validatePrivateEntry!);
+                    if (firstAbandoned)
+                        _ = ReadAbandonedOrder(prefix, issue, validatePrivateEntry!);
+                    else
+                        _ = ReadFailedPairDisposition(prefix, issue, validatePrivateEntry!);
                 }
 
                 continue;
@@ -256,6 +262,9 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
         return true;
     }
 
+    private sealed record GuestDispatchReceipt(int Version, string ArchiveHash,
+        OrderOperationReservation Reservation, string RunId);
+
     private sealed record ModelDispatchReceipt(int Version, string ArchiveHash,
         OrderOperationReservation Reservation, string InputHash);
 
@@ -315,6 +324,53 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
         return disposition;
     }
 
+    private static Dictionary<string, byte[]> ReadInterruptedPairFiles(string prefix, Action<string, bool> validate, bool terminal)
+    {
+        string root = Path.GetDirectoryName(prefix)!;
+        string name = Path.GetFileName(prefix);
+        string[] suffixes = [".json", ".order-approval", ".order.db",
+            ".order.db.candidate-1", ".order.db.evidence-1", ".order.db.model-dispatch-1",
+            ".order.db.snapshot-2", ".order.db.guest-dispatch-2", ".order.db.guest-report-2",
+            ".order.db.candidate-3", ".order.db.evidence-3", ".order.db.model-dispatch-3",
+            ".order.db.snapshot-4", ".order.db.guest-dispatch-4"];
+        var names = suffixes.Select(suffix => name + suffix).ToArray();
+        string[] allowed = terminal ? [.. names, name + ".lock", name + FailedPairDisposition.Suffix] : [.. names, name + ".lock"];
+        OrderCheck.Require(Directory.EnumerateFileSystemEntries(root, name + ".*")
+            .Select(Path.GetFileName).ToHashSet(StringComparer.Ordinal)
+            .SetEquals(allowed), "ORDER_PAIR_INSPECTION_SCOPE");
+        var snapshot = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+        foreach (string file in names)
+        {
+            string path = Path.Combine(root, file);
+            OrderCheck.Require(RegularFileExists(path), "ORDER_PAIR_INSPECTION_FILE");
+            validate(path, false);
+            snapshot.Add(file, DevelopmentJobEvidence.ReadBoundedFile(path, 1024 * 1024));
+        }
+
+        return snapshot;
+    }
+
+    private static FailedPairDisposition ReadFailedPairDisposition(string prefix, int issue, Action<string, bool> validate)
+    {
+        OrderCheck.Require(issue == FailedPairDisposition.Issue, "ORDER_PAIR_ABANDONMENT_ISSUE");
+        var files = ReadInterruptedPairFiles(prefix, validate, terminal: true);
+        string name = Path.GetFileName(prefix);
+        var claim = DevelopmentOrderClaim.Parse(files[name + ".json"], issue);
+        _ = DevelopmentOrderArchive.Parse(files[name + ".order-approval"], claim);
+        string path = prefix + FailedPairDisposition.Suffix;
+        OrderCheck.Require(RegularFileExists(path), "ORDER_PAIR_ABANDONMENT_MISSING");
+        validate(path, false);
+        var disposition = OrderStorageJson.Decode<FailedPairDisposition>(
+            DevelopmentJobEvidence.ReadBoundedFile(path, FailedPairDisposition.MaxBytes), FailedPairDisposition.MaxBytes);
+        disposition.RequireBinding(claim, FailedPairDisposition.HashEvidence(files));
+        byte[] dispatch = OrderStorageJson.Encode(new GuestDispatchReceipt(1, claim.ArchiveHash,
+            disposition.Reservation, DevelopmentOrderGuestReconciliation.RunId(disposition.Reservation)),
+            DevelopmentOrderOperationLedger.EventMaxBytes);
+        OrderCheck.Require(files[name + ".order.db.guest-dispatch-4"].AsSpan().SequenceEqual(dispatch),
+            "ORDER_PAIR_ABANDONMENT_DISPATCH");
+        return disposition;
+    }
+
     // The open file handle provides exclusive sharing across cooperating
     // processes. Keep the lock file permanently; never unlink a live lock.
     // The persisted state remains the claim even after the OS releases the handle.
@@ -357,7 +413,8 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
             try
             {
                 _ = RegularFileExists(lockPath);
-                if (RegularFileExists(prefix + OrderAbandonment.Suffix))
+                if (RegularFileExists(prefix + OrderAbandonment.Suffix)
+                    || RegularFileExists(prefix + FailedPairDisposition.Suffix))
                     throw new InvalidOperationException("ORDER_ABANDONED");
                 // Never infer an uncommitted transition from an abandoned temp file.
                 // Preserve it for explicit reconciliation; no automatic deletion.
@@ -511,28 +568,27 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
         internal Dictionary<string, byte[]> ReadInterruptedPairSnapshot()
         {
             RequireOrderStorage();
-            string database = RequireOrderJournal();
-            string root = Path.GetDirectoryName(database)!;
-            string name = Path.GetFileName(statePath)[..^5];
-            string[] suffixes = [".json", ".order-approval", ".order.db",
-                ".order.db.candidate-1", ".order.db.evidence-1", ".order.db.model-dispatch-1",
-                ".order.db.snapshot-2", ".order.db.guest-dispatch-2", ".order.db.guest-report-2",
-                ".order.db.candidate-3", ".order.db.evidence-3", ".order.db.model-dispatch-3",
-                ".order.db.snapshot-4", ".order.db.guest-dispatch-4"];
-            var names = suffixes.Select(suffix => name + suffix).ToArray();
-            OrderCheck.Require(Directory.EnumerateFileSystemEntries(root, name + ".*")
-                .Select(Path.GetFileName).ToHashSet(StringComparer.Ordinal)
-                .SetEquals([.. names, name + ".lock"]), "ORDER_PAIR_INSPECTION_SCOPE");
-            var snapshot = new Dictionary<string, byte[]>(StringComparer.Ordinal);
-            foreach (string file in names)
-            {
-                string path = Path.Combine(root, file);
-                OrderCheck.Require(RegularFileExists(path), "ORDER_PAIR_INSPECTION_FILE");
-                validatePrivateEntry!(path, false);
-                snapshot.Add(file, DevelopmentJobEvidence.ReadBoundedFile(path, 1024 * 1024));
-            }
+            _ = RequireOrderJournal();
+            return ReadInterruptedPairFiles(statePath[..^5], validatePrivateEntry!, terminal: false);
+        }
 
-            return snapshot;
+        // Caller holds the issue and backend leases, and has just replayed
+        // the private copy and independently checked both guest absences.
+        internal FailedPairDisposition AbandonFailedPair(DevelopmentOrderOperationLedger replayed,
+            string inspectorCommit, string expectedEvidence, string diagnosticHash, OrderIssueObservation observed)
+        {
+            RequireOrderStorage();
+            string prefix = statePath[..^5];
+            var claim = CurrentOrder ?? throw new InvalidOperationException("Order claim missing.");
+            var files = ReadInterruptedPairSnapshot();
+            string evidence = FailedPairDisposition.HashEvidence(files);
+            OrderCheck.Require(evidence == expectedEvidence, "ORDER_PAIR_ABANDONMENT_EVIDENCE_CHANGED");
+            var disposition = FailedPairDisposition.Create(claim, replayed, evidence, diagnosticHash, inspectorCommit, observed);
+            RequireOrderGuestDispatch(disposition.Reservation);
+            WriteNew(prefix + FailedPairDisposition.Suffix, OrderStorageJson.Encode(disposition, FailedPairDisposition.MaxBytes));
+            OrderCheck.Require(ReadFailedPairDisposition(prefix, issue, validatePrivateEntry!) == disposition,
+                "ORDER_PAIR_ABANDONMENT_READBACK");
+            return disposition;
         }
 
         internal void ValidateOrderJournalFiles()
@@ -821,9 +877,6 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
             return bytes;
         }
 
-        private sealed record GuestDispatchReceipt(int Version, string ArchiveHash,
-            OrderOperationReservation Reservation, string RunId);
-
         private string GuestDispatchPath(int sequence) =>
             journalPath + ".guest-dispatch-" + sequence.ToString(CultureInfo.InvariantCulture);
 
@@ -951,7 +1004,8 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
 
         private void RequireOrderStorage()
         {
-            if (RegularFileExists(statePath[..^5] + OrderAbandonment.Suffix))
+            if (RegularFileExists(statePath[..^5] + OrderAbandonment.Suffix)
+                || RegularFileExists(statePath[..^5] + FailedPairDisposition.Suffix))
                 throw new InvalidOperationException("ORDER_ABANDONED");
             _ = RequireArchivedOrder();
             if (validatePrivateEntry is null)

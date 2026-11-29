@@ -268,6 +268,45 @@ internal sealed class PairAcceptanceProfile
             throw new InvalidOperationException("Invalid acceptance profile input was accepted.");
         }
 
+        if (profile.Number == SuccessorIssueNumber)
+        {
+            var historical = DevelopmentOrderClaim.Create(FailedPairDisposition.HistoricalJob, binding, FailedPairDisposition.HistoricalArchive);
+            var pending = new OrderOperationReservation(4, historical.JobId + ":4", "S02", "guest", 420,
+                FailedPairDisposition.HistoricalStart + TimeSpan.TicksPerSecond, null, FailedPairDisposition.HistoricalSnapshot);
+            string commit = new('a', 40);
+            var time = new DateTimeOffset(pending.ObservedUtcTicks, TimeSpan.Zero);
+            var marker = new OrderCommentObservation(100, binding.OwnerId, binding.OwnerLogin,
+                FailedPairDisposition.Marker(commit), time, time);
+            var abandonmentObservation = new OrderIssueObservation(binding.Repository, binding.IssueId, binding.IssueNumber,
+                "fixture", binding.OwnerId, binding.OwnerLogin, true, true, [], time, true, [marker]);
+            var disposition = new FailedPairDisposition(1, historical.JobId, historical.ArchiveHash,
+                FailedPairDisposition.HistoricalEvidence, FailedPairDisposition.HistoricalDiagnostic, commit,
+                FailedPairDisposition.HistoricalStart, FailedPairDisposition.HistoricalCharge,
+                FailedPairDisposition.HistoricalCalculator, FailedPairDisposition.HistoricalFormatter, pending, marker, time);
+            disposition.RequireBinding(historical, FailedPairDisposition.HistoricalEvidence);
+            OrderCheck.Require(FailedPairDisposition.RequireApproval(historical, commit, pending, abandonmentObservation) == marker,
+                "ORDER_PAIR_ABANDONMENT_TEST");
+            byte[] receipt = OrderStorageJson.Encode(disposition, FailedPairDisposition.MaxBytes);
+            OrderCheck.Require(OrderStorageJson.Decode<FailedPairDisposition>(receipt, FailedPairDisposition.MaxBytes) == disposition,
+                "ORDER_PAIR_ABANDONMENT_TEST");
+            Reject(() => disposition.RequireBinding(historical, new string('0', 64)));
+            Reject(() => (disposition with { ReservedSeconds = 600 }).RequireBinding(historical, disposition.EvidenceHash));
+            Reject(() => (disposition with { CalculatorHash = new string('0', 64) }).RequireBinding(historical, disposition.EvidenceHash));
+            Reject(() => (disposition with { DiagnosticHash = new string('0', 64) }).RequireBinding(historical, disposition.EvidenceHash));
+            Reject(() => (disposition with { Reservation = pending with { OperationId = historical.JobId + ":5" } })
+                .RequireBinding(historical, disposition.EvidenceHash));
+            Reject(() => FailedPairDisposition.RequireApproval(historical, commit, pending, abandonmentObservation with { Comments = [] }));
+            Reject(() => FailedPairDisposition.RequireApproval(historical, commit, pending, abandonmentObservation with { CompleteHistory = false }));
+            Reject(() => FailedPairDisposition.RequireApproval(historical, commit, pending, abandonmentObservation with { IsActive = false }));
+            Reject(() => FailedPairDisposition.RequireApproval(historical, commit, pending,
+                abandonmentObservation with { Comments = [marker with { AuthorId = binding.OwnerId + 1 }] }));
+            Reject(() => FailedPairDisposition.RequireApproval(historical, commit, pending, abandonmentObservation with { Comments = [marker, marker] }));
+            Reject(() => FailedPairDisposition.RequireApproval(historical, commit, pending,
+                abandonmentObservation with { Comments = [marker with { UpdatedAt = time.AddSeconds(1) }] }));
+            Reject(() => FailedPairDisposition.RequireApproval(historical, new string('b', 40), pending, abandonmentObservation));
+            Console.WriteLine("PASS: historical failed-pair disposition binds exact evidence, charge, predecessor and immutable owner approval.");
+        }
+
         Reject(() => profile.RequireBinding(binding with { IssueId = 1 }));
         var other = Load(profile.Number == IssueNumber ? SuccessorIssueNumber : IssueNumber);
         Reject(() => other.RequireBinding(binding));
