@@ -161,6 +161,32 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
             "ORDER_ABANDONMENT_PREDECESSOR");
     }
 
+    // Positive predecessor gate for the bounded #74 handover. Never acquire
+    // an executable order lease or open the historical journal read/write.
+    internal FailedPairHandover RequireFailedPairHandover()
+    {
+        if (validatePrivateEntry is null)
+            throw new InvalidOperationException("Private order storage policy required.");
+        _ = ValidateRoot(root);
+        validatePrivateEntry(root, true);
+        string prefix = Path.Combine(root, "issue-74");
+        string lockPath = prefix + ".lock";
+        OrderCheck.Require(RegularFileExists(lockPath)
+            && RegularFileExists(Path.Combine(root, "sandbox-backend.lock")),
+            "ORDER_PAIR_HANDOVER_LOCK");
+        using var backend = AcquireSandboxBackend();
+        validatePrivateEntry(lockPath, false);
+        using var historical = new FileStream(lockPath, FileMode.Open,
+            FileAccess.ReadWrite, FileShare.None);
+        OrderCheck.Require(historical.Length == 0, "ORDER_PAIR_HANDOVER_LOCK");
+        var disposition = ReadFailedPairDisposition(prefix, FailedPairDisposition.Issue,
+            validatePrivateEntry, out var files, out byte[] receipt);
+        disposition.RequireHandoverIdentity();
+        byte[] source = files["issue-74.order.db.candidate-1"];
+        disposition.RequireHandoverCalculator(source);
+        return new FailedPairHandover(disposition, DevelopmentJobState.Hash(receipt), source);
+    }
+
     // Locate the original issue through the private registry only. The
     // scan is not authorization: acquire the canonical issue lock and
     // re-read the selected state under that lock before using it.
@@ -350,18 +376,22 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
         return snapshot;
     }
 
-    private static FailedPairDisposition ReadFailedPairDisposition(string prefix, int issue, Action<string, bool> validate)
+    private static FailedPairDisposition ReadFailedPairDisposition(string prefix, int issue, Action<string, bool> validate) =>
+        ReadFailedPairDisposition(prefix, issue, validate, out _, out _);
+
+    private static FailedPairDisposition ReadFailedPairDisposition(string prefix, int issue, Action<string, bool> validate,
+        out Dictionary<string, byte[]> files, out byte[] receipt)
     {
         OrderCheck.Require(issue == FailedPairDisposition.Issue, "ORDER_PAIR_ABANDONMENT_ISSUE");
-        var files = ReadInterruptedPairFiles(prefix, validate, terminal: true);
+        files = ReadInterruptedPairFiles(prefix, validate, terminal: true);
         string name = Path.GetFileName(prefix);
         var claim = DevelopmentOrderClaim.Parse(files[name + ".json"], issue);
         _ = DevelopmentOrderArchive.Parse(files[name + ".order-approval"], claim);
         string path = prefix + FailedPairDisposition.Suffix;
         OrderCheck.Require(RegularFileExists(path), "ORDER_PAIR_ABANDONMENT_MISSING");
         validate(path, false);
-        var disposition = OrderStorageJson.Decode<FailedPairDisposition>(
-            DevelopmentJobEvidence.ReadBoundedFile(path, FailedPairDisposition.MaxBytes), FailedPairDisposition.MaxBytes);
+        receipt = DevelopmentJobEvidence.ReadBoundedFile(path, FailedPairDisposition.MaxBytes);
+        var disposition = OrderStorageJson.Decode<FailedPairDisposition>(receipt, FailedPairDisposition.MaxBytes);
         disposition.RequireBinding(claim, FailedPairDisposition.HashEvidence(files));
         byte[] dispatch = OrderStorageJson.Encode(new GuestDispatchReceipt(1, claim.ArchiveHash,
             disposition.Reservation, DevelopmentOrderGuestReconciliation.RunId(disposition.Reservation)),

@@ -77,6 +77,18 @@ internal sealed record FailedPairDisposition(int Version, string JobId, string A
             Approval ?? throw new InvalidOperationException("ORDER_PAIR_ABANDONMENT_APPROVAL"), ObservedAt);
     }
 
+    // The historical receipt is not a new order approval. Pin the actually
+    // reviewed inspector and original owner decision before handing over S01.
+    internal void RequireHandoverIdentity() =>
+        OrderCheck.Require(InspectorCommit == "2c8ff505533e5f3b904a7009a2dc173e92d88144"
+            && Approval is { Id: 7255565818, AuthorId: 55017501, AuthorLogin: "Snahdul" },
+            "ORDER_PAIR_HANDOVER_IDENTITY");
+
+    internal void RequireHandoverCalculator(byte[] source) =>
+        OrderCheck.Require(source.Length is > 0 and <= OrderCandidateCheckpoint.MaxBytes
+            && DevelopmentJobState.Hash(source) == HistoricalCalculator
+            && CalculatorHash == HistoricalCalculator, "ORDER_PAIR_HANDOVER_CALCULATOR");
+
     internal static FailedPairDisposition Create(DevelopmentOrderClaim claim, DevelopmentOrderOperationLedger replayed,
         string evidenceHash, string diagnosticHash, string inspectorCommit, OrderIssueObservation observed)
     {
@@ -101,3 +113,7 @@ internal sealed record FailedPairDisposition(int Version, string JobId, string A
         return result;
     }
 }
+
+// In-memory read result only; neither a workflow event nor a dispatch grant.
+internal sealed record FailedPairHandover(FailedPairDisposition Disposition,
+    string DispositionHash, ReadOnlyMemory<byte> CalculatorSource);

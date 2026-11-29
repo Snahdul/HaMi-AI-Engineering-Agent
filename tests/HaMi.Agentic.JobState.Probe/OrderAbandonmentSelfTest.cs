@@ -10,6 +10,7 @@ internal static partial class PersistenceBridgeProbe
         var store = DevelopmentJobStateRoot.OpenOrderProbeFixture(root, create: true);
         try
         {
+            Reject(() => { _ = store.RequireFailedPairHandover(); });
             var approval = FixtureApproval();
             DevelopmentOrderClaim claim;
             DevelopmentOrderOperationLedger ledger;

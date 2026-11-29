@@ -69,6 +69,18 @@ internal static class PairAcceptanceEntry
         OrderCheck.Require(actual.AsSpan().SequenceEqual(expected), "ACCEPTANCE_HOST_BINDING");
     }
 
+    internal static async Task<int> InspectHandoverAsync(string hostRepository, string hostCommit)
+    {
+        hostRepository = Path.GetFullPath(hostRepository);
+        await RequireHostAsync(hostRepository, hostCommit);
+        var store = DevelopmentJobStateRoot.Open(hostRepository, null);
+        var handover = store.RequireFailedPairHandover();
+        var disposition = handover.Disposition;
+        Console.WriteLine(FormattableString.Invariant(
+            $"ACCEPTANCE_PAIR_HANDOVER_VERIFIED: issue=74; job={disposition.JobId}; archive={disposition.ArchiveHash}; evidence={disposition.EvidenceHash}; disposition={handover.DispositionHash}; calculator={disposition.CalculatorHash}; bytes={handover.CalculatorSource.Length}; charged={disposition.ReservedSeconds}; approval={disposition.Approval.Id}"));
+        return 0;
+    }
+
     internal static async Task<int> RunAsync(string[] args)
     {
         bool first = args[0] == "pair-acceptance-74-start";

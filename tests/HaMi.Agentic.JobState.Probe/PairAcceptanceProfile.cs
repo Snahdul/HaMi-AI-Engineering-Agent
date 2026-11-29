@@ -304,7 +304,19 @@ internal sealed class PairAcceptanceProfile
             Reject(() => FailedPairDisposition.RequireApproval(historical, commit, pending,
                 abandonmentObservation with { Comments = [marker with { UpdatedAt = time.AddSeconds(1) }] }));
             Reject(() => FailedPairDisposition.RequireApproval(historical, new string('b', 40), pending, abandonmentObservation));
-            Console.WriteLine("PASS: historical failed-pair disposition binds exact evidence, charge, predecessor and immutable owner approval.");
+            const string handoverHost = "2c8ff505533e5f3b904a7009a2dc173e92d88144";
+            var handover = disposition with
+            {
+                InspectorCommit = handoverHost,
+                Approval = marker with { Id = 7255565818, Body = FailedPairDisposition.Marker(handoverHost) }
+            };
+            handover.RequireBinding(historical, handover.EvidenceHash);
+            handover.RequireHandoverIdentity();
+            Reject(() => disposition.RequireHandoverIdentity());
+            Reject(() => (handover with { Approval = handover.Approval with { Id = 100 } }).RequireHandoverIdentity());
+            Reject(() => handover.RequireHandoverCalculator([]));
+            Reject(() => handover.RequireHandoverCalculator([1]));
+            Console.WriteLine("PASS: historical failed-pair disposition binds exact evidence, charge, predecessor and immutable owner approval; handover rejects alternate receipt identity and calculator bytes.");
         }
 
         Reject(() => profile.RequireBinding(binding with { IssueId = 1 }));
