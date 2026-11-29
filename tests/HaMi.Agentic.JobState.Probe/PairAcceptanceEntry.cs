@@ -83,7 +83,7 @@ internal static class PairAcceptanceEntry
 
     // Explicit HaMi11-only storage proof with real historical bytes and a
     // disposable synthetic successor. Never writes the account order registry.
-    internal static async Task<int> TestImportStorageAsync(string hostRepository, string hostCommit)
+    internal static async Task<int> TestImportStorageAsync(string hostRepository, string baselineRepository, string hostCommit)
     {
         hostRepository = Path.GetFullPath(hostRepository);
         await RequireHostAsync(hostRepository, hostCommit);
@@ -112,16 +112,16 @@ internal static class PairAcceptanceEntry
         var observed = new OrderIssueObservation(profile.Repository, fixtureIssue, fixtureIssue, fixtureTitle,
             profile.OwnerId, profile.OwnerLogin, true, true, body, time, true, [comment]);
         var approval = DevelopmentOrderApproval.Observe(observed, profile, policy);
-        // Read exact historical Git blobs, not candidate checkout files.
-        async Task<byte[]> ReadBaselineAsync(string path) => System.Text.Encoding.UTF8.GetBytes(
-            await DevelopmentWorktreeGuard.GitAsync(hostRepository, "--no-replace-objects", "cat-file", "blob",
-                FailedPairImport.BaselineCommit + ":" + path));
-        var baseline = new OrderGitBaseline(FailedPairImport.BaselineCommit,
-            await ReadBaselineAsync(DevelopmentAgentContract.PairPath),
-            await ReadBaselineAsync(DevelopmentAgentContract.PairScopePath),
-            await ReadBaselineAsync(DevelopmentAgentContract.PairFirst),
-            await ReadBaselineAsync(DevelopmentAgentContract.PairSecond));
-        baseline.RequireBinding(approval.Binding);
+        // The reviewed baseline is a separate local four-file repository,
+        // not an object in the host repository. Reuse its exact-byte gate.
+        baselineRepository = Path.GetFullPath(baselineRepository);
+        OrderCheck.Require(!string.Equals(hostRepository, baselineRepository, StringComparison.OrdinalIgnoreCase),
+            "ORDER_IMPORTED_BASELINE_SEPARATE");
+        var baseline = await DevelopmentWorktreeGuard.ObserveOrderBaselineAsync(baselineRepository, approval.Binding);
+        string tree = (await DevelopmentWorktreeGuard.GitAsync(baselineRepository, "--no-replace-objects",
+            "rev-parse", FailedPairImport.BaselineCommit + "^{tree}")).Trim();
+        OrderCheck.Require(tree == "211f8e007c5d76b1a09d665a2e364345d16d9f34", "ORDER_IMPORTED_BASELINE_TREE");
+        Console.WriteLine("PASS: reviewed isolated baseline commit, tree and four exact byte hashes.");
         string root = Path.Combine(Path.GetTempPath(), "hami-job-probe-" + Guid.NewGuid().ToString("N"));
         var store = DevelopmentJobStateRoot.OpenOrderProbeFixture(root, create: true);
         try
