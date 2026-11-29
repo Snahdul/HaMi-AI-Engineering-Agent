@@ -4759,7 +4759,7 @@ internal static partial class PersistenceBridgeProbe
                         if (state.Ledger.Sequence > 0)
                         {
                             var descriptor = state.Ledger.ImportedS01 ?? throw new InvalidOperationException("Import missing.");
-                            _ = DevelopmentOrderModelReconciliation.Observe(owner, state.Ledger, new(descriptor, importSource));
+                            DevelopmentOrderModelReconciliation.Observe(owner, state.Ledger, new(descriptor, importSource));
                         }
                         Sender.Tell(state);
                     }
