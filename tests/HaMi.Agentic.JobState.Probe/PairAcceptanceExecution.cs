@@ -17,15 +17,16 @@ internal static partial class PersistenceBridgeProbe
         OrderCheck.Require(OperatingSystem.IsWindows(), "ACCEPTANCE_HAMI11_ONLY");
         long processStart = DateTime.UtcNow.Ticks;
         long hostStart = Stopwatch.GetTimestamp();
-        var profile = PairAcceptanceProfile.Load();
         var claim = owner.CurrentOrder ?? throw new InvalidOperationException("Acceptance claim missing.");
+        var profile = PairAcceptanceProfile.Load(claim.Binding.IssueNumber);
+        OrderCheck.Require(profile.Number == PairAcceptanceProfile.SuccessorIssueNumber, "ACCEPTANCE_HISTORICAL_ONLY");
         profile.RequireBinding(claim.Binding);
         var archive = owner.RequireArchivedOrder();
         OrderCheck.Require(archive.EffectiveLimits == profile.Policy.Defaults
             && archive.Binding == claim.Binding, "ACCEPTANCE_ARCHIVE");
         // Stage data has its own existing protected workspace; never use
         // the workspace store to acquire the actual order/backend lease.
-        OrderCheck.Require(root == DevelopmentJobStateRoot.PreparePairAcceptanceWorkspace(claim.JobId, create: false),
+        OrderCheck.Require(root == DevelopmentJobStateRoot.PreparePairAcceptanceWorkspace(claim.JobId, create: false, issue: profile.Number),
             "ACCEPTANCE_WORKSPACE_IDENTITY");
         DevelopmentIsolatedRunner.ValidateStoragePaths(hostRepository, baselineRepository, root);
         PairAcceptanceEntry.RequireHostBinding(root, claim, hostCommit, create: false);
@@ -39,7 +40,8 @@ internal static partial class PersistenceBridgeProbe
         OrderCheck.Require(Directory.Exists(results) && new DirectoryInfo(results).LinkTarget is null
             && (File.GetAttributes(results) & FileAttributes.ReparsePoint) == 0, "ACCEPTANCE_RESULTS_ROOT");
         await PairAcceptanceEntry.RequireHostAsync(hostRepository, hostCommit);
-        store.RequireAcceptanceBackendIdle(PairAcceptanceProfile.IssueNumber);
+        profile.RequirePriorAbandonment(store);
+        store.RequireAcceptanceBackendIdle(profile.Number);
         await profile.ObserveApprovalAsync(baselineRepository, gateway, claim, hostCommit, ct);
         if (string.IsNullOrWhiteSpace(apiKey))
             throw new InvalidOperationException("Acceptance model credential missing.");
@@ -67,9 +69,10 @@ internal static partial class PersistenceBridgeProbe
             {
                 ct.ThrowIfCancellationRequested();
                 await PairAcceptanceEntry.RequireHostAsync(hostRepository, hostCommit);
-                _ = DevelopmentJobStateRoot.PreparePairAcceptanceWorkspace(claim.JobId, create: false);
+                _ = DevelopmentJobStateRoot.PreparePairAcceptanceWorkspace(claim.JobId, create: false, issue: profile.Number);
                 PairAcceptanceEntry.RequireHostBinding(root, claim, hostCommit, create: false);
-                store.RequireAcceptanceBackendIdle(PairAcceptanceProfile.IssueNumber);
+                profile.RequirePriorAbandonment(store);
+                store.RequireAcceptanceBackendIdle(profile.Number);
                 return await profile.ObserveApprovalAsync(baselineRepository, gateway, claim, hostCommit, ct);
             }
 
@@ -84,7 +87,7 @@ internal static partial class PersistenceBridgeProbe
 
             string NewStage(string name, IReadOnlyDictionary<string, byte[]> files)
             {
-                _ = DevelopmentJobStateRoot.PreparePairAcceptanceWorkspace(claim.JobId, create: false);
+                _ = DevelopmentJobStateRoot.PreparePairAcceptanceWorkspace(claim.JobId, create: false, issue: profile.Number);
                 string target = Path.Combine(root, name);
                 OrderCheck.Require(!Directory.Exists(target) && !File.Exists(target)
                     && new DirectoryInfo(target).LinkTarget is null, "ACCEPTANCE_STAGE_EXISTS");
@@ -188,7 +191,7 @@ internal static partial class PersistenceBridgeProbe
                 // using the original approval for historical assignment validation.
                 await AuthorityAsync();
                 var generated = await DevelopmentOrderModelDispatch.RunS01Async(owner, current.Ledger, request,
-                    approval, assignment, PairAcceptanceProfile.Catalog(), (await BaselineAsync()).Calculator, apiKey, ct);
+                    approval, assignment, profile.Catalog(), (await BaselineAsync()).Calculator, apiKey, ct);
                 await RecordModelAsync(generated, formatter: false);
                 var model = current.Ledger;
                 var candidate = model.LatestCandidate ?? throw new InvalidOperationException("Acceptance candidate missing.");
@@ -255,7 +258,7 @@ internal static partial class PersistenceBridgeProbe
             await AdmitAsync(formatterRequest, new AdmitFormatter(formatterRequest));
             await AuthorityAsync();
             var formatterResult = await DevelopmentOrderModelDispatch.RunS02Async(owner, current.Ledger, formatterRequest,
-                formatterApproval, formatterAssignment, PairAcceptanceProfile.Catalog(), inputs, apiKey, ct);
+                formatterApproval, formatterAssignment, profile.Catalog(), inputs, apiKey, ct);
             await RecordModelAsync(formatterResult, formatter: true);
             var formatterModel = current.Ledger;
             var formatterCandidate = formatterModel.LatestCandidate

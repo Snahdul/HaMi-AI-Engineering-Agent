@@ -137,6 +137,24 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
         }
     }
 
+    // A successor must positively prove the exact predecessor disposition,
+    // not merely pass a registry scan in which the old claim is absent.
+    internal void RequireAbandonedOrder(int issue, string jobId, string archiveHash,
+        string journalHash, string dispatchHash)
+    {
+        OrderCheck.Require(issue > 0, "ORDER_ABANDONMENT_ISSUE");
+        using var backend = AcquireSandboxBackend();
+        string prefix = Path.Combine(root, "issue-" + issue.ToString(CultureInfo.InvariantCulture));
+        string lockPath = prefix + ".lock";
+        OrderCheck.Require(RegularFileExists(lockPath), "ORDER_ABANDONMENT_LOCK");
+        validatePrivateEntry!(lockPath, false);
+        using var historical = new FileStream(lockPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        var disposition = ReadAbandonedOrder(prefix, issue, validatePrivateEntry!);
+        OrderCheck.Require(disposition.JobId == jobId && disposition.ArchiveHash == archiveHash
+            && disposition.JournalHash == journalHash && disposition.DispatchHash == dispatchHash,
+            "ORDER_ABANDONMENT_PREDECESSOR");
+    }
+
     // Locate the original issue through the private registry only. The
     // scan is not authorization: acquire the canonical issue lock and
     // re-read the selected state under that lock before using it.

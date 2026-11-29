@@ -3,7 +3,7 @@ using HaMi.Agentic.Cli.Features.Development;
 using HaMi.Agentic.Cli.Runtime;
 
 // Explicit test-executable entry only. It is not a production CLI command.
-// The human must approve both the exact Issue #73 order and the exact host
+// The human must approve both the exact successor order and the exact host
 // revision after CI/build and exclusive local backend preflight.
 internal static class PairAcceptanceEntry
 {
@@ -71,7 +71,8 @@ internal static class PairAcceptanceEntry
 
     internal static async Task<int> RunAsync(string[] args)
     {
-        bool first = args[0] == "pair-acceptance-73-start";
+        bool first = args[0] == "pair-acceptance-74-start";
+        OrderCheck.Require(first || args[0] == "pair-acceptance-74-resume", "ACCEPTANCE_HISTORICAL_ONLY");
         string hostRepository = Path.GetFullPath(args[1]);
         string baselineRepository = Path.GetFullPath(args[2]);
         string hostCommit = args[3];
@@ -80,7 +81,7 @@ internal static class PairAcceptanceEntry
         OrderCheck.Require(jobId.Length == 32 && jobId.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f'),
             "ACCEPTANCE_JOB_ID");
         using var gateway = new GitHubIssueGateway();
-        var profile = PairAcceptanceProfile.Load();
+        var profile = PairAcceptanceProfile.Load(PairAcceptanceProfile.SuccessorIssueNumber);
         // No claim, local journal or guest before current authenticated
         // authority and exact reviewed baseline have been checked.
         _ = await profile.ObserveApprovalAsync(baselineRepository, gateway, null, hostCommit, CancellationToken.None);
@@ -88,18 +89,19 @@ internal static class PairAcceptanceEntry
         if (string.IsNullOrWhiteSpace(apiKey))
             throw new InvalidOperationException("Acceptance model credential missing.");
         string workspace = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "HaMiPairAcceptance73-" + jobId);
+            "HaMiPairAcceptance74-" + jobId);
         DevelopmentIsolatedRunner.ValidateStoragePaths(hostRepository, baselineRepository, workspace);
         var store = DevelopmentJobStateRoot.Open(hostRepository, workspace);
-        using var owner = store.AcquireOrder(PairAcceptanceProfile.IssueNumber);
+        using var owner = store.AcquireOrder(profile.Number);
         OrderCheck.Require(first ? owner.CurrentOrder is null : owner.CurrentOrder?.JobId == jobId,
             "ACCEPTANCE_EXISTING_CLAIM");
-        store.RequireAcceptanceBackendIdle(PairAcceptanceProfile.IssueNumber);
+        profile.RequirePriorAbandonment(store);
+        store.RequireAcceptanceBackendIdle(profile.Number);
         var approval = await profile.ObserveApprovalAsync(baselineRepository, gateway, owner.CurrentOrder,
             hostCommit, CancellationToken.None);
         if (first)
             owner.ClaimOrder(jobId, approval);
-        string root = DevelopmentJobStateRoot.PreparePairAcceptanceWorkspace(jobId, first);
+        string root = DevelopmentJobStateRoot.PreparePairAcceptanceWorkspace(jobId, first, profile.Number);
         OrderCheck.Require(root == workspace, "ACCEPTANCE_WORKSPACE_IDENTITY");
         var claim = owner.CurrentOrder ?? throw new InvalidOperationException("Acceptance claim missing.");
         RequireHostBinding(root, claim, hostCommit, create: first);

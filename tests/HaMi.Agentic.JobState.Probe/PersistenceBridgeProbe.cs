@@ -4664,7 +4664,7 @@ internal static partial class PersistenceBridgeProbe
                     "ACCEPTANCE_ACTOR_PROFILE");
             }
             else
-                OrderCheck.Require(claim.Binding.IssueNumber != PairAcceptanceProfile.IssueNumber,
+                OrderCheck.Require(!PairAcceptanceProfile.IsReviewedIssue(claim.Binding.IssueNumber),
                     "ACCEPTANCE_FIXTURE_FORBIDDEN");
 
             this.calculatorScenario = calculatorScenario;

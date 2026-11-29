@@ -111,6 +111,12 @@ internal static partial class PersistenceBridgeProbe
             string marker = Path.Combine(root, "issue-" + Issue.ToString(System.Globalization.CultureInfo.InvariantCulture)
                 + OrderAbandonment.Suffix);
             byte[] receipt = File.ReadAllBytes(marker);
+            var prior = OrderStorageJson.Decode<OrderAbandonment>(receipt, OrderAbandonment.MaxBytes);
+            store.RequireAbandonedOrder(Issue, prior.JobId, prior.ArchiveHash, prior.JournalHash, prior.DispatchHash);
+            Reject(() => store.RequireAbandonedOrder(Issue, new string('b', 32),
+                prior.ArchiveHash, prior.JournalHash, prior.DispatchHash));
+            Reject(() => store.RequireAbandonedOrder(Issue + 1, prior.JobId,
+                prior.ArchiveHash, prior.JournalHash, prior.DispatchHash));
             File.WriteAllBytes(marker, [.. receipt, 0x20]);
             Reject(() => store.RequireAcceptanceBackendIdle(Issue + 1));
             File.WriteAllBytes(marker, receipt);
@@ -119,6 +125,8 @@ internal static partial class PersistenceBridgeProbe
             try
             {
                 Reject(() => store.RequireAcceptanceBackendIdle(Issue + 1));
+                Reject(() => store.RequireAbandonedOrder(Issue, prior.JobId,
+                    prior.ArchiveHash, prior.JournalHash, prior.DispatchHash));
             }
             finally
             {

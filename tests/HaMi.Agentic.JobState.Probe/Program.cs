@@ -10,14 +10,20 @@ internal static class Program
 
     private static async Task<int> Main(string[] args)
     {
-        if (args.Length == 4 && args[0] == "pair-acceptance-73-start"
-            || args.Length == 5 && args[0] == "pair-acceptance-73-resume")
+        if (args.Length == 4 && args[0] == "pair-acceptance-74-start"
+            || args.Length == 5 && args[0] == "pair-acceptance-74-resume")
             return await PairAcceptanceEntry.RunAsync(args);
 
         // Inspect only the historical, interrupted Issue #73 acceptance.
         if (args.Length == 5 && args[0] is "pair-acceptance-73-inspect" or "pair-acceptance-73-abandon")
             return await PersistenceBridgeProbe.InspectInterruptedPairAsync(args[1], args[2], args[3], args[4],
                 abandon: args[0] == "pair-acceptance-73-abandon");
+
+        if (args.Length == 1 && args[0] == "pair-acceptance-profile-self-test")
+        {
+            PairAcceptanceProfile.SelfTest();
+            return 0;
+        }
 
         if (args.Length == 1 && args[0] == "order-abandonment-self-test")
         {

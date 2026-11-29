@@ -1,12 +1,15 @@
 using System.Text;
 using HaMi.Agentic.Cli.Features.Development;
 
-// Only the isolated Issue #73 acceptance host may use this profile.
+// Fixed reviewed acceptance profiles only; #73 is historical, #74 is the successor.
 // It is not a production policy, a grant of authority or a dispatch path.
 internal sealed class PairAcceptanceProfile
 {
     internal const int IssueNumber = 73;
     internal const long IssueId = 6646199459L;
+    internal const int SuccessorIssueNumber = 74;
+    private const long SuccessorIssueId = 6677186337L;
+    private const string SuccessorOrderHash = "F1183DA054DE869F1F1F686ECDB76861552EF18375F3B809C5F33E013A5D9820";
     internal const string Model = "gpt-5.4-mini";
     private const long OwnerId = 55017501;
     private const string OwnerLogin = "Snahdul";
@@ -27,11 +30,22 @@ internal sealed class PairAcceptanceProfile
         new("FINAL", "guest", 420)
     ];
 
-    private PairAcceptanceProfile(DevelopmentOrderBudgetPolicy policy) => Policy = policy;
+    private PairAcceptanceProfile(DevelopmentOrderBudgetPolicy policy, int number, long id, string planHash)
+    {
+        Policy = policy;
+        Number = number;
+        Id = id;
+        PlanHash = planHash;
+    }
 
     internal DevelopmentOrderBudgetPolicy Policy { get; }
+    internal int Number { get; }
+    private long Id { get; }
+    private string PlanHash { get; }
 
-    internal static PairAcceptanceProfile Load()
+    internal static bool IsReviewedIssue(int number) => number is IssueNumber or SuccessorIssueNumber;
+
+    internal static PairAcceptanceProfile Load(int number = IssueNumber)
     {
         using Stream stream = typeof(PairAcceptanceProfile).Assembly.GetManifestResourceStream("HaMi.Probe.PairAcceptance73Policy")
             ?? throw new InvalidOperationException("ACCEPTANCE_POLICY_MISSING");
@@ -46,7 +60,12 @@ internal sealed class PairAcceptanceProfile
             && policy.Maximums == Limits && policy.FinalVerificationSeconds == 420
             && policy.SafetyReserveSeconds == 150 && Operations.Sum(operation => operation.Seconds) == 1440,
             "ACCEPTANCE_POLICY_BINDING");
-        return new(policy);
+        return number switch
+        {
+            IssueNumber => new(policy, IssueNumber, IssueId, OrderHash),
+            SuccessorIssueNumber => new(policy, SuccessorIssueNumber, SuccessorIssueId, SuccessorOrderHash),
+            _ => throw new InvalidOperationException("ACCEPTANCE_PROFILE_UNREVIEWED")
+        };
     }
 
     // The future host calls this before initial claim and before every new
@@ -56,7 +75,7 @@ internal sealed class PairAcceptanceProfile
     {
         ct.ThrowIfCancellationRequested();
         var baseline = await DevelopmentWorktreeGuard.ObserveOrderBaselineAsync(repository);
-        var observed = await gateway.ObserveOrderAsync(IssueNumber, ct);
+        var observed = await gateway.ObserveOrderAsync(Number, ct);
         var profile = new OrderReviewedProfile(GitHubIssueGateway.Repository, OwnerId, OwnerLogin,
             BaselineCommit, ContractHash, ScopeHash, Policy.Sha256, CalculatorHash, FormatterHash);
         var approval = DevelopmentOrderApproval.Observe(observed, profile, Policy);
@@ -70,12 +89,13 @@ internal sealed class PairAcceptanceProfile
     }
 
     // The final reviewed host commit cannot be embedded in the commit
-    // itself. Require a separate exact, immutable owner decision on #73.
-    private static void RequireHostApproval(OrderIssueObservation observed,
+    // itself. Require a separate exact, immutable owner decision on the reviewed issue.
+    private void RequireHostApproval(OrderIssueObservation observed,
         OrderCommentObservation orderApproval, string hostCommit)
     {
         OrderCheck.Require(OrderCheck.Commit(hostCommit), "ACCEPTANCE_HOST_COMMIT");
-        string expected = $"HaMi-Acceptance-Host: v1 {hostCommit} {OrderHash}";
+        OrderCheck.Require(observed.Number == Number && observed.IssueId == Id, "ACCEPTANCE_HOST_ISSUE");
+        string expected = $"HaMi-Acceptance-Host: v1 {hostCommit} {PlanHash}";
         var markers = observed.Comments.Where(comment => comment.AuthorId == OwnerId
             && comment.AuthorLogin == OwnerLogin
             && comment.Body.Contains("HaMi-Acceptance-Host", StringComparison.Ordinal)).ToArray();
@@ -87,22 +107,22 @@ internal sealed class PairAcceptanceProfile
     internal void RequireBinding(OrderBinding binding)
     {
         OrderCheck.Require(binding.Repository == GitHubIssueGateway.Repository
-            && binding.IssueId == IssueId && binding.IssueNumber == IssueNumber && binding.Revision == 1
-            && binding.OrderHash == OrderHash && binding.BaseCommit == BaselineCommit
+            && binding.IssueId == Id && binding.IssueNumber == Number && binding.Revision == 1
+            && binding.OrderHash == PlanHash && binding.BaseCommit == BaselineCommit
             && binding.ApprovalCommentId > 0 && binding.OwnerId == OwnerId && binding.OwnerLogin == OwnerLogin
             && binding.ContractHash == ContractHash && binding.ScopeHash == ScopeHash
             && binding.PolicyHash == Policy.Sha256 && binding.CalculatorBaselineHash == CalculatorHash
             && binding.FormatterBaselineHash == FormatterHash, "ACCEPTANCE_ORDER_BINDING");
     }
 
-    private static OrderAgentIdentity AgentFor(string step)
+    private OrderAgentIdentity AgentFor(string step)
     {
         OrderCheck.Require(step is "S01" or "S02", "ACCEPTANCE_ASSIGNMENT_STEP");
         string profileHash = DevelopmentJobState.Hash(OrderStorageJson.Encode(new
         {
             Version = 1,
-            IssueId,
-            OrderHash,
+            IssueId = Id,
+            OrderHash = PlanHash,
             PolicyHash,
             Step = step,
             Competency = "csharp",
@@ -113,7 +133,7 @@ internal sealed class PairAcceptanceProfile
             DevelopmentAiGenerator.ReservedConfigurationHash(step, Model));
     }
 
-    internal static OrderAgentProfile[] Catalog() =>
+    internal OrderAgentProfile[] Catalog() =>
         [new(AgentFor("S01"), true, ["csharp"]), new(AgentFor("S02"), true, ["csharp"])];
 
     private OrderAssignment AssignmentFor(DevelopmentOrderClaim claim, string step, long observedUtcTicks)
@@ -173,12 +193,42 @@ internal sealed class PairAcceptanceProfile
         DevelopmentOrderOperationLedger ledger, OrderOperationReservation request) =>
         DevelopmentOrderAdmission.Decide(claim, ledger, request, RequiredAfter(claim, ledger, request));
 
+    internal void RequirePriorAbandonment(DevelopmentJobStateStore store)
+    {
+        OrderCheck.Require(Number == SuccessorIssueNumber, "ACCEPTANCE_HISTORICAL_ONLY");
+        store.RequireAbandonedOrder(IssueNumber, "51439e36917e4d16af025c95e53d87fe",
+            "DA4CF6F9C2139FF147D9464B2C8CD5492316DFCF4ACEBF30F38DA79F14D8CEFF",
+            "C29904A4D9B34B5B8BFC892BD90E13FF5908B5EE9366C4B6048B66793F0A3388",
+            "630724B25F5AC514ED2852214475F3DF32395A8E6BEFCF868F5DCBF41B169A7D");
+    }
+
     internal static void SelfTest()
     {
-        var profile = Load();
+        SelfTestProfile(Load());
+        SelfTestProfile(Load(SuccessorIssueNumber));
+        var historical = Load();
+        var successor = Load(SuccessorIssueNumber);
+        OrderCheck.Require(historical.Catalog()[0].Identity.ProfileHash != successor.Catalog()[0].Identity.ProfileHash
+            && historical.Catalog()[0].Identity.ConfigurationHash == successor.Catalog()[0].Identity.ConfigurationHash,
+            "ACCEPTANCE_SUCCESSOR_ASSIGNMENT");
+        try
+        {
+            _ = Load(75);
+        }
+        catch (InvalidOperationException ex) when (ex.Message == "ACCEPTANCE_PROFILE_UNREVIEWED")
+        {
+            Console.WriteLine("PASS: reviewed acceptance profiles isolated; unknown issue rejected.");
+            return;
+        }
+
+        throw new InvalidOperationException("Unreviewed acceptance profile accepted.");
+    }
+
+    private static void SelfTestProfile(PairAcceptanceProfile profile)
+    {
         // Pure binding and budget tests only; this deliberately creates no
         // approval, claim file, journal, HTTP request or sandbox.
-        var binding = new OrderBinding(GitHubIssueGateway.Repository, IssueId, IssueNumber, 1, OrderHash,
+        var binding = new OrderBinding(GitHubIssueGateway.Repository, profile.Id, profile.Number, 1, profile.PlanHash,
             BaselineCommit, 1, OwnerId, OwnerLogin, ContractHash, ScopeHash, PolicyHash, CalculatorHash, FormatterHash);
         var claim = DevelopmentOrderClaim.Create(new string('a', 32), binding, new string('A', 64));
         long now = DateTimeOffset.UtcNow.UtcTicks;
@@ -188,13 +238,13 @@ internal sealed class PairAcceptanceProfile
         var agent = assigned.Agent;
         var assignment = OrderOperationAgentBinding.FromAssignment(assigned);
         var request = ledger.Propose(claim.JobId, "S01", "model", 90, now, assignment);
-        var reloaded = Load().RequireAssignment(claim, request);
+        var reloaded = Load(profile.Number).RequireAssignment(claim, request);
         var formatter = profile.AssignmentFor(claim, "S02", now);
         if (reloaded != assigned || assigned.DecidedAt.UtcTicks != now
             || assigned.Agent.ConfigurationHash == formatter.Agent.ConfigurationHash
             || assigned.Agent.ProfileHash == formatter.Agent.ProfileHash
-            || Catalog().Count(item => item.Identity == assigned.Agent) != 1
-            || Catalog().Count(item => item.Identity == formatter.Agent) != 1)
+            || profile.Catalog().Count(item => item.Identity == assigned.Agent) != 1
+            || profile.Catalog().Count(item => item.Identity == formatter.Agent) != 1)
             throw new InvalidOperationException("Acceptance assignment cannot be reconstructed exactly.");
         var decision = profile.Decide(claim, ledger, request);
         var remaining = profile.RequiredAfter(claim, ledger, request);
@@ -219,6 +269,9 @@ internal sealed class PairAcceptanceProfile
         }
 
         Reject(() => profile.RequireBinding(binding with { IssueId = 1 }));
+        var other = Load(profile.Number == IssueNumber ? SuccessorIssueNumber : IssueNumber);
+        Reject(() => other.RequireBinding(binding));
+        Reject(() => other.RequireAssignment(claim, request));
         Reject(() => profile.RequireBinding(binding with { OrderHash = new string('0', 64) }));
         Reject(() => profile.RequireBinding(binding with { BaseCommit = new string('0', 40) }));
         Reject(() => profile.RequireBinding(binding with { PolicyHash = new string('0', 64) }));
@@ -239,22 +292,23 @@ internal sealed class PairAcceptanceProfile
         {
             Assignment = assignment with { AssignmentHash = new string('0', 64) }
         }));
-        Console.WriteLine("PASS: Issue 73 acceptance profile pins order, baseline and budget; exact five-operation plan preserves FINAL reserve and rejects altered bindings, extensions and model substitutions.");
-        Console.WriteLine("PASS: Issue 73 model assignments reconstruct exact reserved identity without a client; timestamp, configuration and assignment hash substitutions rejected.");
+        Console.WriteLine($"PASS: Issue {profile.Number} acceptance profile pins order, baseline and budget; exact five-operation plan preserves FINAL reserve and rejects altered bindings, extensions and model substitutions.");
+        Console.WriteLine($"PASS: Issue {profile.Number} model assignments reconstruct exact reserved identity without a client; timestamp, configuration and assignment hash substitutions rejected.");
         string hostCommit = new('b', 40);
         var orderApproval = new OrderCommentObservation(1, OwnerId, OwnerLogin, "offline test", new(now, TimeSpan.Zero), new(now, TimeSpan.Zero));
         var hostApproval = new OrderCommentObservation(2, OwnerId, OwnerLogin,
-            $"HaMi-Acceptance-Host: v1 {hostCommit} {OrderHash}", orderApproval.CreatedAt, orderApproval.CreatedAt);
-        var observed = new OrderIssueObservation(GitHubIssueGateway.Repository, IssueId, IssueNumber,
+            $"HaMi-Acceptance-Host: v1 {hostCommit} {profile.PlanHash}", orderApproval.CreatedAt, orderApproval.CreatedAt);
+        var observed = new OrderIssueObservation(GitHubIssueGateway.Repository, profile.Id, profile.Number,
             "offline test", OwnerId, OwnerLogin, true, true, [], orderApproval.CreatedAt, true, [hostApproval]);
-        RequireHostApproval(observed, orderApproval, hostCommit);
-        Reject(() => RequireHostApproval(observed with { Comments = [] }, orderApproval, hostCommit));
-        Reject(() => RequireHostApproval(observed with { Comments = [hostApproval, hostApproval] }, orderApproval, hostCommit));
-        Reject(() => RequireHostApproval(observed with
+        profile.RequireHostApproval(observed, orderApproval, hostCommit);
+        Reject(() => other.RequireHostApproval(observed, orderApproval, hostCommit));
+        Reject(() => profile.RequireHostApproval(observed with { Comments = [] }, orderApproval, hostCommit));
+        Reject(() => profile.RequireHostApproval(observed with { Comments = [hostApproval, hostApproval] }, orderApproval, hostCommit));
+        Reject(() => profile.RequireHostApproval(observed with
         {
             Comments = [hostApproval with { UpdatedAt = hostApproval.CreatedAt.AddSeconds(1) }]
         }, orderApproval, hostCommit));
-        Reject(() => RequireHostApproval(observed, orderApproval, new string('c', 40)));
-        Console.WriteLine("PASS: Issue 73 exact immutable owner host approval required; missing, duplicate, edited and wrong revision rejected.");
+        Reject(() => profile.RequireHostApproval(observed, orderApproval, new string('c', 40)));
+        Console.WriteLine($"PASS: Issue {profile.Number} exact immutable owner host approval required; missing, duplicate, edited and wrong revision rejected.");
     }
 }

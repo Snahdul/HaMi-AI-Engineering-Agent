@@ -74,7 +74,7 @@ internal static class DevelopmentJobStateRoot
 
     // Fixed private workspace for the isolated real acceptance, separate
     // from canonical claim storage. Never create a second state store here.
-    internal static string PreparePairAcceptanceWorkspace(string jobId, bool create)
+    internal static string PreparePairAcceptanceWorkspace(string jobId, bool create, int issue = 73)
     {
         if (!OperatingSystem.IsWindows())
             throw new PlatformNotSupportedException("Pair acceptance is restricted to HaMi11.");
@@ -82,7 +82,8 @@ internal static class DevelopmentJobStateRoot
             && jobId.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f'), "ACCEPTANCE_WORKSPACE_IDENTITY");
         string parent = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         OrderCheck.Require(Path.IsPathFullyQualified(parent) && Directory.Exists(parent), "ACCEPTANCE_WORKSPACE_PARENT");
-        string root = Path.Combine(parent, "HaMiPairAcceptance73-" + jobId);
+        OrderCheck.Require(issue is 73 or 74, "ACCEPTANCE_WORKSPACE_ISSUE");
+        string root = Path.Combine(parent, "HaMiPairAcceptance" + issue.ToString(CultureInfo.InvariantCulture) + "-" + jobId);
         using WindowsIdentity identity = WindowsIdentity.GetCurrent();
         SecurityIdentifier user = identity.User ?? throw new InvalidOperationException("Recovery account SID missing.");
         ValidateWindowsParent(parent, user);
