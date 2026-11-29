@@ -4743,8 +4743,8 @@ internal static partial class PersistenceBridgeProbe
             OrderCheck.Require(correction == (importSource is not null), "ORDER_IMPORTED_S01_ACTOR_MODE");
             if (importSource is not null)
             {
-                // Same persistent actor and claim identity; this bounded mode
-                // registers no reservation, generation or guest commands.
+                // Same persistent actor and claim identity. This slice
+                // permits only S02 model admission and evidence recording.
                 OrderCheck.Require(acceptance is null && !modelScenario && !softScenario && !calculatorScenario
                     && archive.Binding == claim.Binding && archive.EffectiveLimits == limits
                     && policy.Sha256 == claim.Binding.PolicyHash, "ORDER_IMPORTED_S01_ACTOR_PROFILE");
@@ -4756,6 +4756,11 @@ internal static partial class PersistenceBridgeProbe
                     {
                         OrderCheck.Require(recovered, "ORDER_IMPORTED_S01_RECOVERY");
                         state.Ledger.ImportedS01?.RequireEvidence(owner, importSource);
+                        if (state.Ledger.Sequence > 0)
+                        {
+                            var descriptor = state.Ledger.ImportedS01 ?? throw new InvalidOperationException("Import missing.");
+                            _ = DevelopmentOrderModelReconciliation.Observe(owner, state.Ledger, new(descriptor, importSource));
+                        }
                         Sender.Tell(state);
                     }
                     catch (Exception ex) when (ex is InvalidOperationException or IOException)
@@ -4794,6 +4799,54 @@ internal static partial class PersistenceBridgeProbe
                         BridgeState next = Next(state, evt);
                         IActorRef reply = Sender;
                         Persist(evt, _ =>
+                        {
+                            state = next;
+                            reply.Tell(state);
+                        });
+                    }
+                    catch (Exception ex) when (ex is InvalidOperationException or IOException)
+                    {
+                        Sender.Tell(new Status.Failure(ex));
+                    }
+                });
+                Command<AdmitFormatter>(command =>
+                {
+                    try
+                    {
+                        OrderCheck.Require(recovered && state.Stage == 8
+                            && state.Ledger.BudgetStop is null && state.Ledger.SoftStop is null,
+                            "ORDER_IMPORTED_S02_ADMISSION");
+                        var descriptor = state.Ledger.ImportedS01 ?? throw new InvalidOperationException("Import missing.");
+                        descriptor.RequireEvidence(owner, importSource);
+                        var decision = DevelopmentOrderAdmission.Decide(claim, state.Ledger, command.Request,
+                            [new("S02", "guest", 420), new("FINAL", "guest", 420)]);
+                        BridgeState next = Next(state, decision.Event);
+                        IActorRef reply = Sender;
+                        Persist(decision.Event, _ =>
+                        {
+                            state = next;
+                            reply.Tell(state);
+                        });
+                    }
+                    catch (Exception ex) when (ex is InvalidOperationException or IOException)
+                    {
+                        Sender.Tell(new Status.Failure(ex));
+                    }
+                });
+                Command<RecordFormatter>(command =>
+                {
+                    try
+                    {
+                        OrderCheck.Require(recovered && state.Stage == 9, "ORDER_IMPORTED_S02_RECORD");
+                        var descriptor = state.Ledger.ImportedS01 ?? throw new InvalidOperationException("Import missing.");
+                        var context = new OrderImportedModelContext(descriptor, importSource);
+                        descriptor.RequireEvidence(owner, importSource);
+                        BridgeState next = Next(state, command.Event);
+                        var observation = DevelopmentOrderModelReconciliation.Observe(owner, next.Ledger, context);
+                        OrderCheck.Require(next.Stage == 9 || observation.Status != OrderModelRecoveryStatus.PendingBlocked,
+                            "ORDER_IMPORTED_S02_COMPLETION");
+                        IActorRef reply = Sender;
+                        Persist(command.Event, _ =>
                         {
                             state = next;
                             reply.Tell(state);
@@ -5292,12 +5345,30 @@ internal static partial class PersistenceBridgeProbe
                 };
             if (FailedPairImport.IsCorrectionBudget(limits))
             {
-                OrderCheck.Require(previous.Stage == 1, "ORDER_IMPORTED_S01_REPLAY_STAGE");
-                return previous with
+                if (previous.Stage == 1)
+                    return previous with
+                    {
+                        Stage = 8,
+                        Ledger = previous.Ledger.ImportS01(claim, DevelopmentOrderOperationLedger.DecodeImportedS01(evt))
+                    };
+                if (previous.Stage == 8)
                 {
-                    Stage = 8,
-                    Ledger = previous.Ledger.ImportS01(claim, DevelopmentOrderOperationLedger.DecodeImportedS01(evt))
-                };
+                    var request = evt.StartsWith("budget-stop-v1:", StringComparison.Ordinal)
+                        ? DevelopmentOrderOperationLedger.DecodeBudgetStop(evt).Request
+                        : evt.StartsWith("soft-stop-v1:", StringComparison.Ordinal)
+                            ? DevelopmentOrderOperationLedger.DecodeSoftStop(evt).Request
+                            : DevelopmentOrderOperationLedger.DecodeReservation(evt);
+                    var decision = DevelopmentOrderAdmission.Decide(claim, previous.Ledger, request,
+                        [new("S02", "guest", 420), new("FINAL", "guest", 420)]);
+                    OrderCheck.Require(decision.Event == evt, "ORDER_IMPORTED_S02_ADMISSION_EVENT");
+                    return previous with { Stage = decision.Ledger.Pending is null ? 8 : 9, Ledger = decision.Ledger };
+                }
+                OrderCheck.Require(previous.Stage == 9, "ORDER_IMPORTED_S02_REPLAY_STAGE");
+                var ledger = evt.StartsWith("candidate-v2:", StringComparison.Ordinal)
+                    ? previous.Ledger.Checkpoint(claim, DevelopmentOrderOperationLedger.DecodeCandidate(evt))
+                    : previous.Ledger.Complete(DevelopmentOrderOperationLedger.DecodeCompletion(evt));
+                _ = DevelopmentOrderWorkflow.Select(claim, ledger);
+                return previous with { Stage = ledger.Pending is null ? 10 : 9, Ledger = ledger };
             }
             if (calculatorScenario && previous.Stage is (1 or 7 or 10 or 13))
             {

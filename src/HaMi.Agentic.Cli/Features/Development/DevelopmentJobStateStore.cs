@@ -751,23 +751,23 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
         // Immutable exact host-observation bytes; never a second mutable
         // workflow authority. Persist completion only after readback.
         internal OrderOperationCompletion StoreOrderOperationEvidence(OrderOperationEvidence evidence,
-            OrderCandidateCheckpoint? generated = null, OrderS01Accepted? accepted = null)
+            OrderCandidateCheckpoint? generated = null, OrderS01Accepted? accepted = null, OrderImportedModelContext? imported = null)
         {
             RequireOrderStorage();
             DevelopmentOrderClaim claim = CurrentOrder ?? throw new InvalidOperationException("Order claim missing.");
             string path = OperationEvidencePath(evidence.ValidateBinding(claim));
-            RequireModelEvidenceCandidate(evidence, generated, accepted);
+            RequireModelEvidenceCandidate(evidence, generated, accepted, imported);
             if (RegularFileExists(path))
                 throw new InvalidOperationException("Order operation evidence already exists.");
             byte[] bytes = evidence.Serialize();
             var completion = evidence.Completion();
             WriteNew(path, bytes);
-            _ = RequireOrderOperationEvidence(evidence.Reservation, completion, generated, accepted);
+            _ = RequireOrderOperationEvidence(evidence.Reservation, completion, generated, accepted, imported);
             return completion;
         }
 
         internal OrderOperationEvidence RequireOrderOperationEvidence(OrderOperationReservation reservation,
-            OrderOperationCompletion completion, OrderCandidateCheckpoint? generated = null, OrderS01Accepted? accepted = null)
+            OrderOperationCompletion completion, OrderCandidateCheckpoint? generated = null, OrderS01Accepted? accepted = null, OrderImportedModelContext? imported = null)
         {
             RequireOrderStorage();
             DevelopmentOrderClaim claim = CurrentOrder ?? throw new InvalidOperationException("Order claim missing.");
@@ -787,7 +787,7 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
             OrderCheck.Require(DevelopmentJobState.Hash(bytes) == completion.EvidenceHash, "ORDER_EVIDENCE_HASH");
             var evidence = OrderStorageJson.Decode<OrderOperationEvidence>(bytes, OrderOperationEvidence.MaxBytes);
             evidence.ValidateCompletion(claim, reservation, completion);
-            RequireModelEvidenceCandidate(evidence, generated, accepted);
+            RequireModelEvidenceCandidate(evidence, generated, accepted, imported);
             return evidence;
         }
 
@@ -795,20 +795,30 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
         // descriptor and exact protected bytes, never a raw orphan report.
         // Old synthetic test receipts cannot substitute for real evidence.
         private void RequireModelEvidenceCandidate(OrderOperationEvidence evidence, OrderCandidateCheckpoint? generated,
-            OrderS01Accepted? accepted)
+            OrderS01Accepted? accepted, OrderImportedModelContext? imported)
         {
             if (evidence.Version == 3)
             {
                 var claim = CurrentOrder ?? throw new InvalidOperationException("Order claim missing.");
-                var predecessor = accepted ?? throw new InvalidOperationException("ORDER_FORMATTER_PREDECESSOR");
-                OrderCheck.Require(evidence.InputHash == OrderCandidateCheckpoint.FormatterInputHash(claim, predecessor),
-                    "ORDER_FORMATTER_INPUT_BINDING");
-                _ = RequireOrderCandidate(predecessor.Candidate);
-                if (generated is not null)
-                    generated.RequireFormatterInput(claim, predecessor);
+                OrderCheck.Require((accepted is null) != (imported is null), "ORDER_FORMATTER_PREDECESSOR");
+                if (imported is not null)
+                {
+                    imported.Descriptor.RequireEvidence(this, imported.Source);
+                    OrderCheck.Require(evidence.InputHash == OrderCandidateCheckpoint.FormatterInputHash(claim, imported.Descriptor),
+                        "ORDER_FORMATTER_INPUT_BINDING");
+                    generated?.RequireFormatterInput(claim, imported.Descriptor);
+                }
+                else
+                {
+                    var predecessor = accepted ?? throw new InvalidOperationException("ORDER_FORMATTER_PREDECESSOR");
+                    OrderCheck.Require(evidence.InputHash == OrderCandidateCheckpoint.FormatterInputHash(claim, predecessor),
+                        "ORDER_FORMATTER_INPUT_BINDING");
+                    _ = RequireOrderCandidate(predecessor.Candidate);
+                    generated?.RequireFormatterInput(claim, predecessor);
+                }
             }
             else
-                OrderCheck.Require(accepted is null, "ORDER_MODEL_EVIDENCE_OBSERVER");
+                OrderCheck.Require(accepted is null && imported is null, "ORDER_MODEL_EVIDENCE_OBSERVER");
             if (evidence.Observer == OrderOperationEvidence.FixtureObserver)
             {
                 OrderCheck.Require(generated is null, "ORDER_MODEL_EVIDENCE_OBSERVER");
@@ -821,7 +831,7 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
                 int sequence = evidence.ValidateBinding(claim);
                 OrderCheck.Require(generated is null && !RegularFileExists(CandidatePath(sequence)),
                     "ORDER_MODEL_REJECTED_RESPONSE_CANDIDATE");
-                RequireOrderModelDispatch(evidence.Reservation, accepted);
+                RequireOrderModelDispatch(evidence.Reservation, accepted, imported);
                 return;
             }
 
@@ -834,19 +844,19 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
                 && candidate.ArtifactHash == evidence.OutputHash
                 && candidate.ObservedUtcTicks >= evidence.Reservation.ObservedUtcTicks
                 && candidate.ObservedUtcTicks <= evidence.ObservedUtcTicks, "ORDER_MODEL_EVIDENCE_CANDIDATE");
-            RequireOrderModelDispatch(evidence.Reservation, accepted);
+            RequireOrderModelDispatch(evidence.Reservation, accepted, imported);
             _ = RequireOrderCandidate(candidate);
         }
 
         private string ModelDispatchPath(int sequence) =>
             journalPath + ".model-dispatch-" + sequence.ToString(CultureInfo.InvariantCulture);
 
-        private (string Path, byte[] Bytes) BoundModelDispatch(OrderOperationReservation reservation, OrderS01Accepted? accepted)
+        private (string Path, byte[] Bytes) BoundModelDispatch(OrderOperationReservation reservation, OrderS01Accepted? accepted, OrderImportedModelContext? imported)
         {
             RequireOrderStorage();
             DevelopmentOrderClaim claim = CurrentOrder ?? throw new InvalidOperationException("Order claim missing.");
             OrderCheck.Require(reservation.Version == 4 && reservation.Kind == "model"
-                && reservation.Step == (accepted is null ? "S01" : "S02")
+                && reservation.Step == (accepted is null && imported is null ? "S01" : "S02")
                 && reservation.SnapshotHash is null && reservation.ReservedSeconds > 0 && reservation.ObservedUtcTicks > 0,
                 "ORDER_MODEL_DISPATCH_RESERVATION");
             (reservation.Assignment ?? throw new InvalidOperationException("ORDER_OPERATION_ASSIGNMENT")).Validate();
@@ -857,9 +867,11 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
                 || sequence is < 1 or > OrderCandidateCheckpoint.MaxSequence
                 || id != prefix + sequence.ToString(CultureInfo.InvariantCulture))
                 throw new InvalidOperationException("ORDER_MODEL_DISPATCH_SEQUENCE");
-            string inputHash = accepted is null ? claim.Binding.CalculatorBaselineHash
-                : OrderCandidateCheckpoint.FormatterInputHash(claim, accepted);
-            byte[] bytes = OrderStorageJson.Encode(new ModelDispatchReceipt(accepted is null ? 1 : 2,
+            OrderCheck.Require(accepted is null || imported is null, "ORDER_FORMATTER_PREDECESSOR");
+            imported?.Descriptor.RequireEvidence(this, imported.Source);
+            string inputHash = imported is not null ? OrderCandidateCheckpoint.FormatterInputHash(claim, imported.Descriptor)
+                : accepted is null ? claim.Binding.CalculatorBaselineHash : OrderCandidateCheckpoint.FormatterInputHash(claim, accepted);
+            byte[] bytes = OrderStorageJson.Encode(new ModelDispatchReceipt(imported is not null ? 3 : accepted is null ? 1 : 2,
                 claim.ArchiveHash, reservation, inputHash), DevelopmentOrderOperationLedger.EventMaxBytes);
             return (ModelDispatchPath(sequence), bytes);
         }
@@ -867,12 +879,13 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
         // This is a private once-only intent, not an outcome or fresh ack.
         // Consume before calling the external provider; never on replay.
         internal void ConsumeOrderModelDispatch(DevelopmentOrderOperationLedger acknowledged,
-            OrderOperationReservation reservation)
+            OrderOperationReservation reservation, OrderImportedModelContext? imported = null)
         {
-            var accepted = reservation.Step == "S02"
+            OrderCheck.Require(acknowledged.ImportedS01 == imported?.Descriptor, "ORDER_IMPORTED_S02_DISPATCH");
+            var accepted = reservation.Step == "S02" && imported is null
                 ? acknowledged.AcceptedS01 ?? throw new InvalidOperationException("ORDER_FORMATTER_PREDECESSOR")
                 : null;
-            var (path, bytes) = BoundModelDispatch(reservation, accepted);
+            var (path, bytes) = BoundModelDispatch(reservation, accepted, imported);
             DevelopmentOrderClaim claim = CurrentOrder ?? throw new InvalidOperationException("Order claim missing.");
             OrderCheck.Require(acknowledged.Pending == reservation && acknowledged.ArchiveHash == claim.ArchiveHash,
                 "ORDER_MODEL_DISPATCH_PENDING");
@@ -881,12 +894,12 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
             var limits = acknowledged.CurrentLimits ?? throw new InvalidOperationException("Order budget missing.");
             _ = acknowledged.DispatchAllowance(limits, reservation.OperationId, DateTime.UtcNow.Ticks);
             WriteNew(path, bytes);
-            RequireOrderModelDispatch(reservation, accepted);
+            RequireOrderModelDispatch(reservation, accepted, imported);
         }
 
-        internal void RequireOrderModelDispatch(OrderOperationReservation reservation, OrderS01Accepted? accepted = null)
+        internal void RequireOrderModelDispatch(OrderOperationReservation reservation, OrderS01Accepted? accepted = null, OrderImportedModelContext? imported = null)
         {
-            var (path, expected) = BoundModelDispatch(reservation, accepted);
+            var (path, expected) = BoundModelDispatch(reservation, accepted, imported);
             if (!RegularFileExists(path))
                 throw new InvalidOperationException("Order model dispatch receipt missing.");
             validatePrivateEntry!(path, false);

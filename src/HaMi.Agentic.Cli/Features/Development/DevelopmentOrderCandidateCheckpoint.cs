@@ -57,6 +57,25 @@ internal sealed record OrderCandidateCheckpoint(
             "ORDER_FORMATTER_INPUT_BINDING");
     }
 
+    internal static string FormatterInputHash(DevelopmentOrderClaim claim, OrderImportedS01 imported)
+    {
+        imported.RequireBinding(claim);
+        return DevelopmentJobState.Hash(OrderStorageJson.Encode(new
+        {
+            Version = 2,
+            claim.ArchiveHash,
+            FormatterBaselineHash = claim.Binding.FormatterBaselineHash,
+            ImportedCalculator = imported
+        }, DevelopmentJobState.MaxBytes));
+    }
+
+    internal void RequireFormatterInput(DevelopmentOrderClaim claim, OrderImportedS01 imported)
+    {
+        _ = ValidateBinding(claim);
+        OrderCheck.Require(Version == 2 && InputHash == FormatterInputHash(claim, imported),
+            "ORDER_FORMATTER_INPUT_BINDING");
+    }
+
     internal void ValidateBytes(byte[] bytes) =>
         OrderCheck.Require(bytes.Length == ByteCount && bytes.Length is > 0 and <= MaxBytes
             && DevelopmentJobState.Hash(bytes) == ArtifactHash, "ORDER_CANDIDATE_BYTES");

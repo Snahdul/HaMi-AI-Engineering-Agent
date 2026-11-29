@@ -18,7 +18,7 @@ internal sealed record OrderModelRecoveryObservation(OrderModelRecoveryStatus St
 internal static class DevelopmentOrderModelReconciliation
 {
     internal static OrderModelRecoveryObservation Observe(DevelopmentJobStateStore.Lease owner,
-        DevelopmentOrderOperationLedger recovered)
+        DevelopmentOrderOperationLedger recovered, OrderImportedModelContext? imported = null)
     {
         DevelopmentOrderClaim claim = owner.CurrentOrder ?? throw new InvalidOperationException("Order claim missing.");
         _ = owner.RequireArchivedOrder();
@@ -31,7 +31,13 @@ internal static class DevelopmentOrderModelReconciliation
             ?? throw new InvalidOperationException("ORDER_MODEL_RECOVERY_RESERVATION");
         OrderCheck.Require(reservation.OperationId == operationId && reservation.Kind == "model"
             && reservation.Step is "S01" or "S02", "ORDER_MODEL_RECOVERY_RESERVATION");
-        OrderS01Accepted? accepted = reservation.Step == "S02"
+        OrderCheck.Require(recovered.ImportedS01 == imported?.Descriptor, "ORDER_IMPORTED_S02_RECOVERY");
+        if (imported is not null)
+        {
+            OrderCheck.Require(reservation.Step == "S02" && recovered.AcceptedS01 is null, "ORDER_IMPORTED_S02_RECOVERY");
+            imported.Descriptor.RequireEvidence(owner, imported.Source);
+        }
+        OrderS01Accepted? accepted = reservation.Step == "S02" && imported is null
             ? recovered.AcceptedS01 ?? throw new InvalidOperationException("ORDER_FORMATTER_PREDECESSOR")
             : null;
         if (accepted is not null)
@@ -48,7 +54,9 @@ internal static class DevelopmentOrderModelReconciliation
         {
             if (candidate is not null)
             {
-                owner.RequireOrderModelDispatch(reservation, accepted);
+                owner.RequireOrderModelDispatch(reservation, accepted, imported);
+                if (imported is not null)
+                    candidate.RequireFormatterInput(claim, imported.Descriptor);
                 if (accepted is not null)
                     candidate.RequireFormatterInput(claim, accepted);
                 _ = owner.RequireOrderCandidate(candidate);
@@ -66,7 +74,7 @@ internal static class DevelopmentOrderModelReconciliation
             && completion.EvidenceHash == recovered.LastEvidenceHash
             && completion.ObservedUtcTicks <= recovered.LastUtcTicks,
             "ORDER_MODEL_RECOVERY_COMPLETION");
-        OrderOperationEvidence evidence = owner.RequireOrderOperationEvidence(reservation, completion, candidate, accepted);
+        OrderOperationEvidence evidence = owner.RequireOrderOperationEvidence(reservation, completion, candidate, accepted, imported);
         OrderModelRecoveryStatus status = (evidence.Observer, completion.Outcome) switch
         {
             (OrderOperationEvidence.GeneratedObserver, "succeeded") when candidate is not null => OrderModelRecoveryStatus.Generated,

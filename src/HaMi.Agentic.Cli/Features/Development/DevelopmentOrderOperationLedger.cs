@@ -160,8 +160,16 @@ internal sealed record DevelopmentOrderOperationLedger(
     // eligible operation that cannot fit may produce the durable stop event.
     internal string? BudgetDenial(string jobId, OrderOperationLimits limits, OrderOperationReservation reservation)
     {
-        OrderCheck.Require(limits is { S01Models: > 0, S01Guests: > 0 },
-            "ORDER_IMPORTED_PREDECESSOR_NOT_ENABLED");
+        if (FailedPairImport.IsCorrectionBudget(limits))
+            OrderCheck.Require(CurrentLimits == limits && ImportedS01 is { } imported
+                && imported.JobId == jobId && imported.ArchiveHash == ArchiveHash
+                && AcceptedS01 is null && Sequence == 0 && S01Models == 0 && S01Guests == 0
+                && S02Models == 0 && S02Guests == 0 && FinalGuests == 0 && ReservedSeconds == 0
+                && reservation is { Step: "S02", Kind: "model", ReservedSeconds: 90 },
+                "ORDER_IMPORTED_S02_MODEL_ONLY");
+        else
+            OrderCheck.Require(limits is { S01Models: > 0, S01Guests: > 0 } && ImportedS01 is null,
+                "ORDER_IMPORTED_PREDECESSOR_NOT_ENABLED");
         OrderCheck.Require(AcceptedOrder is null, "ORDER_ALREADY_ACCEPTED");
         OrderCheck.Require(Pending is null, "ORDER_OPERATION_PENDING");
         OrderCheck.Require(reservation.Version == 4
@@ -361,8 +369,13 @@ internal sealed record DevelopmentOrderOperationLedger(
             && sequence == Sequence && LatestCandidate?.OperationId != candidate.OperationId,
             "ORDER_CANDIDATE_PENDING");
         if (candidate.Step == "S02")
-            candidate.RequireFormatterInput(claim, AcceptedS01
-                ?? throw new InvalidOperationException("ORDER_FORMATTER_PREDECESSOR"));
+        {
+            if (ImportedS01 is { } imported)
+                candidate.RequireFormatterInput(claim, imported);
+            else
+                candidate.RequireFormatterInput(claim, AcceptedS01
+                    ?? throw new InvalidOperationException("ORDER_FORMATTER_PREDECESSOR"));
+        }
         RequireObservation(candidate.ObservedUtcTicks);
         return this with { LatestCandidate = candidate, LastUtcTicks = candidate.ObservedUtcTicks };
     }

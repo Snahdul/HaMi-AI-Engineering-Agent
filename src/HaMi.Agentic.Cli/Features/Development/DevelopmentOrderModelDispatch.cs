@@ -77,6 +77,28 @@ internal static class DevelopmentOrderModelDispatch
             accepted, inputHash, cancellationToken);
     }
 
+    internal static Task<OrderModelDispatchResult> RunImportedS02CoreAsync(
+        DevelopmentJobStateStore.Lease owner, DevelopmentOrderOperationLedger acknowledged,
+        OrderOperationReservation reservation, DevelopmentOrderApproval approval,
+        OrderAssignment assignment, IReadOnlyList<OrderAgentProfile> catalog, OrderImportedModelContext imported,
+        byte[] formatterBaseline, Func<string, string, CancellationToken, Task<string>> generate,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var claim = owner.CurrentOrder ?? throw new InvalidOperationException("Order claim missing.");
+        OrderCheck.Require(acknowledged.ImportedS01 == imported.Descriptor && acknowledged.AcceptedS01 is null
+            && assignment.StepId == "S02" && assignment.Agent.Provider == "openai"
+            && assignment.Agent.ConfigurationHash == DevelopmentAiGenerator.ReservedConfigurationHash("S02", assignment.Agent.Model),
+            "ORDER_IMPORTED_S02_MODEL_CONFIGURATION");
+        imported.Descriptor.RequireEvidence(owner, imported.Source);
+        byte[] calculator = owner.RequireImportedCalculator(imported.Descriptor.EvidenceHash, imported.Source).Calculator;
+        string calculatorText = DecodeSource(calculator);
+        string inputHash = OrderCandidateCheckpoint.FormatterInputHash(claim, imported.Descriptor);
+        return RunCoreAsync(owner, acknowledged, reservation, approval, assignment, catalog,
+            formatterBaseline.ToArray(), (source, token) => generate(source, calculatorText, token),
+            null, inputHash, cancellationToken, imported);
+    }
+
     internal static Task<OrderModelDispatchResult> RunAsync(
         DevelopmentJobStateStore.Lease owner, DevelopmentOrderOperationLedger acknowledged,
         OrderOperationReservation reservation, DevelopmentOrderApproval approval,
@@ -91,18 +113,20 @@ internal static class DevelopmentOrderModelDispatch
         OrderOperationReservation reservation, DevelopmentOrderApproval approval,
         OrderAssignment assignment, IReadOnlyList<OrderAgentProfile> catalog, byte[] baseline,
         Func<string, CancellationToken, Task<string>> generate, OrderS01Accepted? accepted,
-        string? formatterInputHash, CancellationToken cancellationToken)
+        string? formatterInputHash, CancellationToken cancellationToken, OrderImportedModelContext? imported = null)
     {
         using var deadline = DevelopmentOrderDispatchDeadline.Start(acknowledged, reservation, cancellationToken);
         var archive = owner.RequireArchivedOrder();
         DevelopmentOrderClaim claim = owner.CurrentOrder ?? throw new InvalidOperationException("Order claim missing.");
-        bool formatter = accepted is not null;
+        bool formatter = accepted is not null || imported is not null;
         string step = formatter ? "S02" : "S01";
         string baselineHash = formatter ? claim.Binding.FormatterBaselineHash : claim.Binding.CalculatorBaselineHash;
         string inputHash = formatterInputHash ?? baselineHash;
         OrderCheck.Require(reservation.Step == step && reservation.Kind == "model"
+            && acknowledged.ImportedS01 == imported?.Descriptor
             && (!formatter || (acknowledged.AcceptedS01 == accepted
-                && inputHash == OrderCandidateCheckpoint.FormatterInputHash(claim, accepted!)))
+                && inputHash == (imported is null ? OrderCandidateCheckpoint.FormatterInputHash(claim, accepted!)
+                    : OrderCandidateCheckpoint.FormatterInputHash(claim, imported.Descriptor))))
             && reservation.SnapshotHash is null && acknowledged.ArchiveHash == claim.ArchiveHash
             && acknowledged.PolicyHash == claim.Binding.PolicyHash
             && approval.Binding == claim.Binding && approval.Order.Plan == archive.Plan,
@@ -120,7 +144,7 @@ internal static class DevelopmentOrderModelDispatch
             "ORDER_MODEL_BASELINE_HASH");
         string source = DecodeSource(input);
         _ = deadline.Limit(TimeSpan.FromSeconds(1));
-        owner.ConsumeOrderModelDispatch(acknowledged, reservation);
+        owner.ConsumeOrderModelDispatch(acknowledged, reservation, imported);
         _ = deadline.Limit(TimeSpan.FromSeconds(1));
 
         // The adapter must be asynchronous and honour cancellation. A
@@ -141,7 +165,7 @@ internal static class DevelopmentOrderModelDispatch
                 "failed", baselineHash, inputHash, null, DateTime.UtcNow.Ticks);
             var failedCompletion = failed.Completion();
             _ = acknowledged.Complete(failedCompletion);
-            OrderCheck.Require(owner.StoreOrderOperationEvidence(failed, accepted: accepted) == failedCompletion,
+            OrderCheck.Require(owner.StoreOrderOperationEvidence(failed, accepted: accepted, imported: imported) == failedCompletion,
                 "ORDER_MODEL_EVIDENCE_COMPLETION");
             _ = deadline.Limit(TimeSpan.FromSeconds(1));
             return new(null, failedCompletion);
@@ -157,7 +181,7 @@ internal static class DevelopmentOrderModelDispatch
             inputHash, bytes.Length, DevelopmentJobState.Hash(bytes), "Generated",
             DateTime.UtcNow.Ticks);
         var checkpointed = acknowledged.Checkpoint(claim, checkpoint);
-        owner.RequireOrderModelDispatch(reservation, accepted);
+        owner.RequireOrderModelDispatch(reservation, accepted, imported);
         _ = deadline.Limit(TimeSpan.FromSeconds(1));
         owner.StoreOrderCandidate(checkpoint, bytes);
         _ = deadline.Limit(TimeSpan.FromSeconds(1));
@@ -168,7 +192,7 @@ internal static class DevelopmentOrderModelDispatch
         var completion = evidence.Completion();
         _ = checkpointed.Complete(completion);
         _ = deadline.Limit(TimeSpan.FromSeconds(1));
-        OrderCheck.Require(owner.StoreOrderOperationEvidence(evidence, checkpoint, accepted) == completion,
+        OrderCheck.Require(owner.StoreOrderOperationEvidence(evidence, checkpoint, accepted, imported) == completion,
             "ORDER_MODEL_EVIDENCE_COMPLETION");
         _ = deadline.Limit(TimeSpan.FromSeconds(1));
         // Caller must persist checkpoint then completion under the same

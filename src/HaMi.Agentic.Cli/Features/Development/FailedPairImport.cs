@@ -93,3 +93,7 @@ internal sealed record OrderImportedS01(int Version, string JobId, string Archiv
         OrderCheck.Require(this == Observe(owner, EvidenceHash, source, ObservedUtcTicks),
             "ORDER_IMPORTED_S01_EVIDENCE");
 }
+
+// Runtime-only context. The source is revalidated against protected storage;
+// the journal stores only the immutable descriptor and its evidence digest.
+internal sealed record OrderImportedModelContext(OrderImportedS01 Descriptor, FailedPairHandover Source);

@@ -112,6 +112,16 @@ internal static class PairAcceptanceEntry
         var observed = new OrderIssueObservation(profile.Repository, fixtureIssue, fixtureIssue, fixtureTitle,
             profile.OwnerId, profile.OwnerLogin, true, true, body, time, true, [comment]);
         var approval = DevelopmentOrderApproval.Observe(observed, profile, policy);
+        // Read exact historical Git blobs, not candidate checkout files.
+        async Task<byte[]> ReadBaselineAsync(string path) => System.Text.Encoding.UTF8.GetBytes(
+            await DevelopmentWorktreeGuard.GitAsync(hostRepository, "--no-replace-objects", "cat-file", "blob",
+                FailedPairImport.BaselineCommit + ":" + path));
+        var baseline = new OrderGitBaseline(FailedPairImport.BaselineCommit,
+            await ReadBaselineAsync(DevelopmentAgentContract.PairPath),
+            await ReadBaselineAsync(DevelopmentAgentContract.PairScopePath),
+            await ReadBaselineAsync(DevelopmentAgentContract.PairFirst),
+            await ReadBaselineAsync(DevelopmentAgentContract.PairSecond));
+        baseline.RequireBinding(approval.Binding);
         string root = Path.Combine(Path.GetTempPath(), "hami-job-probe-" + Guid.NewGuid().ToString("N"));
         var store = DevelopmentJobStateRoot.OpenOrderProbeFixture(root, create: true);
         try
@@ -127,7 +137,7 @@ internal static class PairAcceptanceEntry
                 {
                     evidencePath = host.Database + FailedPairImport.Suffix;
                     (evidenceHash, journaled) = await PersistenceBridgeProbe.RecordImportFixtureAsync(
-                        host, owner, root, source);
+                        host, owner, root, source, approval, baseline);
                     Reject(() => owner.StoreImportedCalculator(source));
                     await host.StopAsync();
                 }
@@ -154,8 +164,8 @@ internal static class PairAcceptanceEntry
                 Reject(() => owner.RequireImportedCalculator(evidenceHash, rereadSource));
             }
 
-            Console.WriteLine("PASS: real historical S01 persisted in isolated synthetic successor; reopened lease readback, duplicate and tamper rejection; no dispatch.");
-            Console.WriteLine("PASS: imported S01 journal ACK and actual Akka/SQLite replay; zero operations, preserved FINAL reserve, S02 selected; altered evidence and duplicate rejected; dispatch still blocked.");
+            Console.WriteLine("PASS: real historical S01 persisted in isolated synthetic successor; reopened lease readback, duplicate and tamper rejection; no external dispatch.");
+            Console.WriteLine("PASS: imported S01 and offline S02 model journal ACK/replay; one model, zero guests, 90 s charged, 420 s FINAL reserve; tampered evidence rejected.");
         }
         finally
         {

@@ -226,6 +226,69 @@ internal static class DevelopmentOrderFormatterVerifier
         return proposal;
     }
 
+    // Imported S01 never becomes a new candidate checkpoint. Reconstruct the
+    // same trusted formatter harness from the protected import and actual
+    // completed S02 model history. No guest reservation is authorized here.
+    internal static Dictionary<string, byte[]> PrepareImported(DevelopmentJobStateStore.Lease owner,
+        DevelopmentOrderOperationLedger importedLedger, DevelopmentOrderOperationLedger completedModel,
+        OrderImportedModelContext context, OrderGitBaseline baseline)
+    {
+        var claim = owner.CurrentOrder ?? throw new InvalidOperationException("Order claim missing.");
+        baseline.RequireBinding(claim.Binding);
+        OrderCheck.Require(importedLedger.ImportedS01 == context.Descriptor
+            && DevelopmentOrderWorkflow.Select(claim, importedLedger) == OrderWorkflowAction.GenerateFormatter,
+            "ORDER_IMPORTED_FORMATTER_ORIGIN");
+        context.Descriptor.RequireEvidence(owner, context.Source);
+        var observed = DevelopmentOrderModelReconciliation.Observe(owner, completedModel, context);
+        if (observed.Status != OrderModelRecoveryStatus.Generated
+            || observed.Candidate is not { Step: "S02", Quality: "Generated" } candidate
+            || observed.Completion is not { } completion)
+            throw new InvalidOperationException("ORDER_IMPORTED_FORMATTER_CANDIDATE");
+        var limits = importedLedger.CurrentLimits ?? throw new InvalidOperationException("Order budget missing.");
+        OrderCheck.Require(completedModel == importedLedger.ReserveWithRequiredWork(claim.JobId, limits,
+            observed.Reservation, [new("S02", "guest", 420), new("FINAL", "guest", 420)])
+            .Checkpoint(claim, candidate).Complete(completion), "ORDER_IMPORTED_FORMATTER_HISTORY");
+        candidate.RequireFormatterInput(claim, context.Descriptor);
+        byte[] calculator = owner.RequireImportedCalculator(context.Descriptor.EvidenceHash, context.Source).Calculator;
+        byte[] formatter = owner.RequireOrderCandidate(candidate);
+        RequireImportedPairScope(owner, context, candidate, baseline, new Dictionary<string, byte[]>(StringComparer.Ordinal)
+        {
+            [DevelopmentAgentContract.PairFirst] = calculator,
+            [DevelopmentAgentContract.PairSecond] = formatter
+        });
+        return new(StringComparer.Ordinal)
+        {
+            ["Demo.csproj"] = DevelopmentOrderCalculatorVerifier.ReadProjectAsset(),
+            ["Program.cs"] = ReadAsset("Program"),
+            ["PairFormatterVerifier.cs"] = ReadAsset("Checks"),
+            ["PairCalculator.cs"] = calculator,
+            ["PairFormatter.cs"] = formatter
+        };
+    }
+
+    internal static void RequireImportedPairScope(DevelopmentJobStateStore.Lease owner, OrderImportedModelContext context,
+        OrderCandidateCheckpoint formatter, OrderGitBaseline baseline, IReadOnlyDictionary<string, byte[]> stagedPair)
+    {
+        var claim = owner.CurrentOrder ?? throw new InvalidOperationException("Order claim missing.");
+        baseline.RequireBinding(claim.Binding);
+        context.Descriptor.RequireEvidence(owner, context.Source);
+        formatter.RequireFormatterInput(claim, context.Descriptor);
+        var scope = DevelopmentContract.Parse(new System.Text.UTF8Encoding(false, true).GetString(baseline.Scope));
+        OrderCheck.Require(scope.TaskId == "sandbox-pair"
+            && scope.AllowedWritePaths.SequenceEqual(
+                [DevelopmentAgentContract.PairFirst, DevelopmentAgentContract.PairSecond], StringComparer.Ordinal)
+            && stagedPair.Count == 2 && stagedPair.Keys.OrderBy(p => p, StringComparer.Ordinal)
+                .SequenceEqual(scope.AllowedWritePaths.OrderBy(p => p, StringComparer.Ordinal), StringComparer.Ordinal)
+            && formatter is { Step: "S02", Quality: "Generated" }, "ORDER_IMPORTED_FORMATTER_SCOPE");
+        byte[] calculator = owner.RequireImportedCalculator(context.Descriptor.EvidenceHash, context.Source).Calculator;
+        byte[] formatterBytes = owner.RequireOrderCandidate(formatter);
+        OrderCheck.Require(!calculator.AsSpan().SequenceEqual(baseline.Calculator)
+            && !formatterBytes.AsSpan().SequenceEqual(baseline.Formatter)
+            && stagedPair[DevelopmentAgentContract.PairFirst].AsSpan().SequenceEqual(calculator)
+            && stagedPair[DevelopmentAgentContract.PairSecond].AsSpan().SequenceEqual(formatterBytes),
+            "ORDER_IMPORTED_FORMATTER_BYTES");
+    }
+
     internal static bool MatchesOutput(string output, string error) =>
         error.Length == 0 && (output == ExpectedStdout + "\n" || output == ExpectedStdout + "\r\n");
 
