@@ -14,8 +14,11 @@ internal sealed record FailedPairImport(int Version, string SuccessorJob, string
     internal const string BaselineCommit = "44eb7f51a94eb69587426515333346d34b21997e";
 
     internal static bool IsCorrectionBudget(OrderOperationLimits limits) =>
-        limits is { Models: 1, Guests: 2, S01Models: 0, S01Guests: 0,
-            S02Models: 1, S02Guests: 1, FinalGuests: 1, Seconds: >= MinimumSeconds and <= 1800 };
+        limits is
+        {
+            Models: 1, Guests: 2, S01Models: 0, S01Guests: 0,
+            S02Models: 1, S02Guests: 1, FinalGuests: 1, Seconds: >= MinimumSeconds and <= 1800
+        };
 
     internal static FailedPairImport Create(DevelopmentOrderClaim claim, DevelopmentOrderArchive archive,
         FailedPairHandover source)
