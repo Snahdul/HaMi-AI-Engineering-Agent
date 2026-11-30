@@ -230,7 +230,7 @@ def shadow_self_test():
 # Internal shadow-only boundary. A future trusted CI adapter must authenticate
 # the reference and establish complete terminal run history; the data below
 # is not an authorization token and is never read from a candidate artifact.
-TRUSTED_PATHS = (".github/workflows", "scripts/quality", ".editorconfig",
+TRUSTED_PATHS = (".github", "scripts", ".editorconfig",
                  ".gitattributes", "Directory.Build.props",
                  "Directory.Packages.props", "global.json")
 REFERENCE_KEYS = {"base", "head", "merge", "tree", "profile",
@@ -314,6 +314,112 @@ def cumulative_shadow_plan(event_name, event, current_merge, reference, read_git
         return fallback("reference-or-git-unavailable")
 
 
+
+# Diagnostic composition only. Never accept a reference from a candidate
+# artifact, environment JSON, or command-line proof. The observer is injected
+# only for offline tests; the live entry point uses the reviewed base adapter.
+SHADOW_REPOSITORY = "Snahdul/HaMi-AI-Engineering-Agent"
+SHADOW_REPOSITORY_ID = 1461651272
+
+
+def shadow_full(reason):
+    plan = shadow_plan(None, {})
+    plan.update(reason=reason, selectionAuthorized=False)
+    return plan
+
+
+def positive_number(value):
+    return type(value) is int and value > 0
+
+
+def compose_shadow_plan(event_name, event, current_merge, reference_id,
+                        current_id, observer, read_git=git):
+    try:
+        bounds = event_range(event_name, event)
+        if bounds is None:
+            return shadow_full("ineligible-event")
+        _, head, base = bounds
+        pr = event["pull_request"]
+        number = event["number"]
+        if (not positive_number(number) or pr["number"] != number
+                or event["repository"]["id"] != SHADOW_REPOSITORY_ID
+                or event["repository"]["full_name"] != SHADOW_REPOSITORY
+                or pr["base"]["repo"]["id"] != SHADOW_REPOSITORY_ID
+                or pr["head"]["repo"]["id"] != SHADOW_REPOSITORY_ID
+                or pr["base"]["ref"] != "main"
+                or not positive_number(reference_id) or not positive_number(current_id)
+                or reference_id == current_id or not sha(current_merge)):
+            return shadow_full("event-identity-mismatch")
+
+        proof = observer(reference_id, current_id, number)
+        if (not isinstance(proof, dict)
+                or proof.get("observation") != "qualified-history-window"
+                or proof.get("mode") != "shadow"
+                or proof.get("selectionAuthorized") is not False):
+            return shadow_full("unqualified-history")
+        if (proof["referenceRunId"] != reference_id or proof["currentRunId"] != current_id
+                or proof["base"] != base or proof["currentHead"] != head):
+            return shadow_full("history-event-mismatch")
+        ids = proof["qualifiedRunIds"]
+        if (not isinstance(ids, list) or not ids or ids[0] != reference_id
+                or not all(positive_number(value) for value in ids)
+                or current_id in ids or len(ids) != len(set(ids))):
+            return shadow_full("invalid-history-inventory")
+        reference = {key: proof[key] for key in REFERENCE_KEYS}
+        plan = cumulative_shadow_plan(event_name, event, current_merge, reference, read_git)
+        plan.update(selectionAuthorized=False, referenceRunId=reference_id,
+                    currentRunId=current_id)
+        return plan
+    except (KeyError, TypeError, AttributeError, OSError, ValueError, subprocess.SubprocessError):
+        return shadow_full("shadow-composition-unavailable")
+
+
+def reviewed_adapter(base, read_git=git):
+    # Precondition: execute this entry point from protected-base code on a
+    # trusted runner, with trusted Python/Git/gh and repository metadata.
+    # This additional byte comparison is not itself a trust root.
+    if not sha(base):
+        raise ValueError("Invalid base identity")
+    directory = Path(__file__).resolve().parent
+    for name in ("select-draft-tests.py", "draft-ci-reference.py"):
+        local = (directory / name).read_bytes()
+        committed = read_git("--no-replace-objects", "show",
+                             base + ":scripts/quality/" + name)
+        if local != committed:
+            raise ValueError("Quality script differs from reviewed base")
+        if name == "draft-ci-reference.py":
+            # Use the exact checked bytes, not a possibly cached module.
+            namespace = {"__name__": "hami_ci_reference",
+                         "__file__": str(directory / name)}
+            exec(compile(local, str(directory / name), "exec"), namespace)
+    return lambda ref, current, number: namespace["observe_history"](
+        ref, current, number, namespace["github_read"])
+
+
+def observe_shadow_environment(reference_text):
+    try:
+        if (not re.fullmatch(r"[1-9][0-9]{0,17}", reference_text)
+                or os.environ.get("GITHUB_REPOSITORY") != SHADOW_REPOSITORY
+                or os.environ.get("GITHUB_REPOSITORY_ID") != str(SHADOW_REPOSITORY_ID)
+                or os.environ.get("GITHUB_RUN_ATTEMPT") != "1"
+                or not re.fullmatch(r"[1-9][0-9]{0,17}", os.environ.get("GITHUB_RUN_ID", ""))):
+            return shadow_full("missing-ci-context")
+        event_name = os.environ["GITHUB_EVENT_NAME"]
+        event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
+        bounds = event_range(event_name, event)
+        if bounds is None:
+            return shadow_full("ineligible-event")
+        merge = os.environ["GITHUB_SHA"]
+        if not sha(merge) or git("--no-replace-objects", "rev-parse", "HEAD").decode("ascii").strip() != merge:
+            return shadow_full("current-checkout-mismatch")
+        observer = reviewed_adapter(bounds[2])
+        return compose_shadow_plan(event_name, event, merge, int(reference_text),
+                                   int(os.environ["GITHUB_RUN_ID"]), observer)
+    except (KeyError, TypeError, AttributeError, OSError, ValueError, subprocess.SubprocessError, SyntaxError):
+        return shadow_full("trusted-context-unavailable")
+
+
+
 def cumulative_self_test():
     import copy
     import tempfile
@@ -387,6 +493,51 @@ def cumulative_self_test():
         result = plan()
         require(result["profile"] == "groups" and result["changedPaths"] == [path]
                 and result["referenceMerge"] == ref_merge and result["currentMerge"] == current)
+        # Composition tests use actual Git history and an injected synthetic
+        # observer. The adapter's own API contract tests remain separate.
+        bound_event = copy.deepcopy(event)
+        bound_event["number"] = 7
+        bound_event["repository"] = {"id": SHADOW_REPOSITORY_ID,
+                                     "full_name": SHADOW_REPOSITORY}
+        bound_event["pull_request"]["number"] = 7
+        bound_event["pull_request"]["base"].update(ref="main", repo={"id": SHADOW_REPOSITORY_ID})
+        bound_event["pull_request"]["head"]["repo"] = {"id": SHADOW_REPOSITORY_ID}
+        observation = dict(proof, mode="shadow", observation="qualified-history-window",
+                           selectionAuthorized=False, referenceRunId=10, currentRunId=12,
+                           currentHead=after, qualifiedRunIds=[10])
+        calls = []
+
+        def composed(data=observation, current_event=bound_event, merge_commit=current):
+            def observe(ref, active, pr_number):
+                calls.append((ref, active, pr_number))
+                return data
+            return compose_shadow_plan("pull_request", current_event, merge_commit,
+                                       10, 12, observe, run)
+
+        result = composed()
+        require(result["profile"] == "groups" and result["changedPaths"] == [path]
+                and result["selectionAuthorized"] is False
+                and calls == [(10, 12, 7)])
+        for candidate in (None, {}, dict(observation, historyComplete=False),
+                          dict(observation, historyInterrupted=True),
+                          dict(observation, selectionAuthorized=True),
+                          dict(observation, referenceRunId=11),
+                          dict(observation, currentRunId=13),
+                          dict(observation, currentHead=green),
+                          dict(observation, qualifiedRunIds=[10, 10]),
+                          dict(observation, qualifiedRunIds=[10, 12]),
+                          dict(observation, tree="a" * 40)):
+            rejected = composed(candidate)
+            require(rejected["profile"] == FULL and not rejected["omittedGroups"]
+                    and rejected["selectionAuthorized"] is False)
+        mismatch = copy.deepcopy(bound_event)
+        mismatch["pull_request"]["head"]["repo"]["id"] = 1
+        count = len(calls)
+        require(composed(current_event=mismatch)["reason"] == "event-identity-mismatch"
+                and len(calls) == count)
+        require(composed(current_event=dict(bound_event, action="ready_for_review"))["profile"] == FULL
+                and len(calls) == count)
+        require(composed(merge_commit=after)["profile"] == FULL)
         full(None)
         for key, value in (("conclusion", "failure"), ("conclusion", "cancelled"),
                            ("profile", "groups"), ("historyComplete", False),
@@ -423,9 +574,13 @@ def cumulative_self_test():
                 == "quality-infrastructure-changed")
         full(current_event=later, merge_commit=merged)
     print("PASS: cumulative merge-tree diff, qualified reference and full fallback.")
+    print("PASS: shadow composition, event binding and no selection authorization.")
 
 
 def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--observe-shadow":
+        print(json.dumps(observe_shadow_environment(sys.argv[2]), sort_keys=True))
+        return
     if sys.argv[1:] == ["--cumulative-self-test"]:
         cumulative_self_test()
         return
