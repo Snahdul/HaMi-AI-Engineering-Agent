@@ -44,6 +44,8 @@ internal static class DevelopmentOrderOperationLedgerTests
         var settled = reserved.Complete(DevelopmentOrderOperationLedger.DecodeCompletion(complete));
         if (settled.Pending is not null || settled.Models != 1 || settled.ReservedSeconds != 30)
             throw new InvalidOperationException("Completion refunded a reservation.");
+        if (settled.LatestModelReservation != reserve || settled.LatestModelCompletion != completion)
+            throw new InvalidOperationException("Completion lost exact model reservation or evidence identity.");
         Reject(() => settled.Complete(completion));
         Reject(() => settled.Reserve(job, limits, reserve));
         Reject(() => reserved.Complete(completion with { Outcome = "unknown" }));
