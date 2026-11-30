@@ -41,6 +41,47 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
+      - name: Select incremental Draft Linux tests
+        id: test-scope
+        if: github.event_name == 'pull_request' && github.event.pull_request.draft == true && github.event.action == 'synchronize' && !contains(github.event.pull_request.labels.*.name, 'ci:full')
+        # Diagnostic only. Always publish full before any observation.
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          echo "profile=full" >> "$GITHUB_OUTPUT"
+          echo 'Draft test profile: full (shadow, no skip authorization)'
+          if [[ ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ || ! "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo 'HAMI_SHADOW_FALLBACK=missing-identity'
+            exit 0
+          fi
+          if ! actual=$(git --no-replace-objects rev-parse HEAD) || [[ "$actual" != "$GITHUB_SHA" ]]; then
+            echo 'HAMI_SHADOW_FALLBACK=current-checkout-mismatch'
+            exit 0
+          fi
+          paths=(.github scripts .editorconfig .gitattributes Directory.Build.props Directory.Packages.props global.json)
+          if ! base_tree=$(git --no-replace-objects ls-tree "$BASE_SHA" -- "${paths[@]}") ||
+             ! current_tree=$(git --no-replace-objects ls-tree "$GITHUB_SHA" -- "${paths[@]}") ||
+             [[ -z "$base_tree" || "$base_tree" != "$current_tree" ]]; then
+            echo 'HAMI_SHADOW_FALLBACK=quality-infrastructure-changed'
+            exit 0
+          fi
+          if ! shadow_dir=$(mktemp -d "$RUNNER_TEMP/hami-shadow.XXXXXX"); then
+            echo 'HAMI_SHADOW_FALLBACK=temporary-directory-unavailable'
+            exit 0
+          fi
+          trap 'rm -rf -- "$shadow_dir"' EXIT
+          for file in observe-draft-shadow.py select-draft-tests.py draft-ci-reference.py; do
+            if ! git --no-replace-objects show "$BASE_SHA:scripts/quality/$file" > "$shadow_dir/$file"; then
+              echo 'HAMI_SHADOW_FALLBACK=reviewed-adapter-unavailable'
+              exit 0
+            fi
+          done
+          if ! timeout 90s python3 -I "$shadow_dir/observe-draft-shadow.py"; then
+            echo 'HAMI_SHADOW_FALLBACK=observer-process-unavailable'
+          fi
+
       - name: Test conservative draft test selection
         run: |
           set -e
@@ -48,16 +89,7 @@ jobs:
           python3 scripts/quality/select-draft-tests.py --shadow-self-test
           python3 scripts/quality/select-draft-tests.py --cumulative-self-test
           python3 scripts/quality/draft-ci-reference.py --self-test
-
-      - name: Select incremental Draft Linux tests
-        id: test-scope
-        if: github.event_name == 'pull_request' && github.event.pull_request.draft == true && github.event.action == 'synchronize' && !contains(github.event.pull_request.labels.*.name, 'ci:full')
-        # Shadow bootstrap: the legacy last-push selector cannot establish
-        # cumulative reference evidence. Do not authorize skips until the
-        # reviewed-base shadow pilot has demonstrated a real positive proof.
-        run: |
-          echo "Draft test profile: full (shadow bootstrap)"
-          echo "profile=full" >> "$GITHUB_OUTPUT"
+          python3 -I scripts/quality/observe-draft-shadow.py --self-test
 
       - name: Install .NET SDK from global.json
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
@@ -65,13 +97,22 @@ jobs:
           global-json-file: global.json
 
       - name: Restore CLI and JobState probe dependency graph
-        run: dotnet restore tests/HaMi.Agentic.JobState.Probe/HaMi.Agentic.JobState.Probe.csproj -p:NuGetAudit=true -p:NuGetAuditMode=all -p:NuGetAuditLevel=low
+        shell: pwsh
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || inputs.base_sha }}
+        run: ./scripts/quality/Invoke-HaMiPreflight.ps1 -Phase Restore -Candidate $env:GITHUB_SHA -Base ([string]$env:BASE_SHA)
 
       - name: Record resolved dependency graph (no restore)
-        run: dotnet package list --project tests/HaMi.Agentic.JobState.Probe/HaMi.Agentic.JobState.Probe.csproj --include-transitive --no-restore
+        shell: pwsh
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || inputs.base_sha }}
+        run: ./scripts/quality/Invoke-HaMiPreflight.ps1 -Phase Dependencies -Candidate $env:GITHUB_SHA -Base ([string]$env:BASE_SHA)
 
       - name: Build
-        run: dotnet build tests/HaMi.Agentic.JobState.Probe/HaMi.Agentic.JobState.Probe.csproj --configuration Release --no-restore
+        shell: pwsh
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || inputs.base_sha }}
+        run: ./scripts/quality/Invoke-HaMiPreflight.ps1 -Phase Build -Candidate $env:GITHUB_SHA -Base ([string]$env:BASE_SHA)
 
       - name: Verify changed C# formatting and analyzers (production and tests)
         id: format-check
@@ -79,7 +120,7 @@ jobs:
         shell: pwsh
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || inputs.base_sha }}
-        run: ./scripts/quality/Invoke-HaMiFormat.ps1 -Base $env:BASE_SHA -Mode Check -SmokeIfEmpty
+        run: ./scripts/quality/Invoke-HaMiPreflight.ps1 -Phase Format -Candidate $env:GITHUB_SHA -Base $env:BASE_SHA
 
       - name: Generate formatting correction patch on failure (read-only CI)
         if: failure() && steps.format-check.outcome == 'failure'
@@ -299,13 +340,22 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Restore CLI and JobState probe dependency graph
-        run: dotnet restore tests/HaMi.Agentic.JobState.Probe/HaMi.Agentic.JobState.Probe.csproj -p:NuGetAudit=true -p:NuGetAuditMode=all -p:NuGetAuditLevel=low
+        shell: pwsh
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || inputs.base_sha }}
+        run: ./scripts/quality/Invoke-HaMiPreflight.ps1 -Phase Restore -Candidate $env:GITHUB_SHA -Base ([string]$env:BASE_SHA)
 
       - name: Record resolved dependency graph (no restore)
-        run: dotnet package list --project tests/HaMi.Agentic.JobState.Probe/HaMi.Agentic.JobState.Probe.csproj --include-transitive --no-restore
+        shell: pwsh
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || inputs.base_sha }}
+        run: ./scripts/quality/Invoke-HaMiPreflight.ps1 -Phase Dependencies -Candidate $env:GITHUB_SHA -Base ([string]$env:BASE_SHA)
 
       - name: Release build with warnings as errors
-        run: dotnet build tests/HaMi.Agentic.JobState.Probe/HaMi.Agentic.JobState.Probe.csproj --configuration Release --no-restore
+        shell: pwsh
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || inputs.base_sha }}
+        run: ./scripts/quality/Invoke-HaMiPreflight.ps1 -Phase Build -Candidate $env:GITHUB_SHA -Base ([string]$env:BASE_SHA)
 
       - name: Verify changed C# formatting and analyzers (production and tests)
         id: format-check
@@ -313,7 +363,7 @@ jobs:
         shell: pwsh
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || inputs.base_sha }}
-        run: ./scripts/quality/Invoke-HaMiFormat.ps1 -Base $env:BASE_SHA -Mode Check -SmokeIfEmpty
+        run: ./scripts/quality/Invoke-HaMiPreflight.ps1 -Phase Format -Candidate $env:GITHUB_SHA -Base $env:BASE_SHA
 
       - name: Generate formatting correction patch on failure (read-only CI)
         if: failure() && steps.format-check.outcome == 'failure'
