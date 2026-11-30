@@ -604,6 +604,35 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
             return ReadInterruptedPairFiles(statePath[..^5], validatePrivateEntry!, terminal: false);
         }
 
+        // Bounded historical #75 snapshot; no journal write or disposition.
+        internal Dictionary<string, byte[]> ReadInterruptedCorrectionSnapshot()
+        {
+            RequireOrderStorage();
+            OrderCheck.Require(issue == FailedPairImport.CorrectionIssue, "ORDER_CORRECTION_INSPECTION_ISSUE");
+            _ = RequireOrderJournal();
+            string root = Path.GetDirectoryName(journalPath)!;
+            const string name = "issue-75";
+            string[] suffixes = [".json", ".order-approval", ".order.db",
+                ".order.db.candidate-1", ".order.db.evidence-1", ".order.db.model-dispatch-1",
+                ".order.db.imported-s01", ".order.db.snapshot-2", ".order.db.guest-dispatch-2",
+                ".order.db.guest-failure-2"];
+            var names = suffixes.Select(suffix => name + suffix).ToArray();
+            string[] allowed = [.. names, name + ".lock"];
+            OrderCheck.Require(Directory.EnumerateFileSystemEntries(root, name + ".*")
+                .Select(Path.GetFileName).ToHashSet(StringComparer.Ordinal).SetEquals(allowed),
+                "ORDER_CORRECTION_INSPECTION_SCOPE");
+            var snapshot = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+            foreach (string file in names)
+            {
+                string path = Path.Combine(root, file);
+                OrderCheck.Require(RegularFileExists(path), "ORDER_CORRECTION_INSPECTION_FILE");
+                validatePrivateEntry!(path, false);
+                snapshot.Add(file, DevelopmentJobEvidence.ReadBoundedFile(path, 1024 * 1024));
+            }
+
+            return snapshot;
+        }
+
         // Caller holds the issue and backend leases, and has just replayed
         // the private copy and independently checked both guest absences.
         internal FailedPairDisposition AbandonFailedPair(DevelopmentOrderOperationLedger replayed,
