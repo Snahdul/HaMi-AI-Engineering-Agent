@@ -58,7 +58,7 @@ internal static partial class PersistenceBridgeProbe
         {
             var actor = host.System.ActorOf(Props.Create(() => new BridgeActor(claim, copiedArchive,
                 copiedArchive.EffectiveLimits, policy, copiedOwner, false, false, false, workspace,
-                null, baselineRepository, CancellationToken.None, source, baseline, true)), "bridge");
+                null, baselineRepository, CancellationToken.None, source, baseline, true, true)), "bridge");
             Task<BridgeState> pending = actor.Ask<BridgeState>(new ReadState(), Deadline);
             await host.Guard.AwaitAsync(pending);
             current = await pending;
@@ -111,5 +111,31 @@ internal static partial class PersistenceBridgeProbe
             $"CORRECTION_INSPECTED: job={jobId}; stage={current.Stage}; sequence={ledger.Sequence}; models={ledger.Models}; guests={ledger.Guests}; charged={ledger.ReservedSeconds}; finalReserve={ledger.FinalReserveSeconds}; action={DevelopmentOrderWorkflow.Select(claim, ledger)}; start={ledger.StartedUtcTicks}; archive={claim.ArchiveHash}; evidence={FailedPairDisposition.HashEvidence(original)}; journal={journalHash}; calculator={imported.CalculatorHash}; candidate={candidate.ArtifactHash}; operation={reservation.OperationId}; run={failure.RunId}; failure={failure.Kind}; receipt={failureHash}; report={failure.ReportHash}"));
         Console.WriteLine("PASS: original protected evidence unchanged; imported S01 and live S02 failure verified; guest absent; no completion or dispatch.");
         return 0;
+    }
+
+    // The reviewed pre-.gitattributes Windows host embedded CRLF verifier
+    // assets. Reconstruct only these exact historical bytes for inspection.
+    // Candidate and calculator bytes, reservations and manifests stay exact.
+    private static void RestoreHistoricalCorrectionVerifierBytes(Dictionary<string, byte[]> files,
+        OrderOperationReservation reservation)
+    {
+        OrderCheck.Require(reservation.OperationId == "2ab30716b6ee4c3295ceec7c5a95a60f:2"
+            && reservation.SnapshotHash == "E9DB7389C0FF3858A5CEE3E93CB298E5C373A6EC964EF0B39D0C67F3FC4F8195",
+            "ORDER_CORRECTION_INSPECTION_HISTORICAL_SNAPSHOT");
+        var utf8 = new System.Text.UTF8Encoding(false, true);
+        Restore("Demo.csproj", "54CCD87890EA060AFC3218434C66075AB8C9D8DF16D6697F51DF9BFDCCA8B828");
+        Restore("Program.cs", "1CFA488C088B7808F2A101C37D96FC3B0768309B9B66ACECFB65E5DF2D51D8E6");
+        Restore("PairFormatterVerifier.cs", "3A00B6995AAB7C8F445CF6C3D823A10BB88D26A2D90809C48856E0C1C99AA4FA");
+        OrderCheck.Require(DevelopmentJobState.Hash(DevelopmentOrderSnapshot.CaptureBytes(files, "Demo.csproj"))
+            == reservation.SnapshotHash, "ORDER_CORRECTION_INSPECTION_HISTORICAL_MANIFEST");
+
+        void Restore(string name, string expectedHash)
+        {
+            byte[] bytes = utf8.GetBytes(utf8.GetString(files[name])
+                .Replace("\r\n", "\n", StringComparison.Ordinal).Replace("\n", "\r\n", StringComparison.Ordinal));
+            OrderCheck.Require(DevelopmentJobState.Hash(bytes) == expectedHash,
+                "ORDER_CORRECTION_INSPECTION_HISTORICAL_ASSET");
+            files[name] = bytes;
+        }
     }
 }

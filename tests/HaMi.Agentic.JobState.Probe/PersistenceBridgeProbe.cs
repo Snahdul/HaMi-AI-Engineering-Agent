@@ -4813,8 +4813,11 @@ internal static partial class PersistenceBridgeProbe
             bool modelScenario, bool softScenario, bool calculatorScenario, string root,
             PairAcceptanceProfile? acceptance = null, string? baselineRepository = null,
             CancellationToken cancellationToken = default, FailedPairHandover? importSource = null,
-            OrderGitBaseline? importBaseline = null, bool liveImport = false)
+            OrderGitBaseline? importBaseline = null, bool liveImport = false, bool inspectHistoricalCorrection = false)
         {
+            OrderCheck.Require(!inspectHistoricalCorrection || liveImport && importSource is not null
+                && claim.Binding.IssueNumber == FailedPairImport.CorrectionIssue
+                && claim.JobId == "2ab30716b6ee4c3295ceec7c5a95a60f", "ORDER_CORRECTION_INSPECTION_ACTOR");
             this.acceptance = acceptance;
             if (acceptance is not null)
             {
@@ -4876,6 +4879,10 @@ internal static partial class PersistenceBridgeProbe
 
                 void RequireRecoveredEvidence(BridgeState view)
                 {
+                    if (inspectHistoricalCorrection)
+                        OrderCheck.Require(view.Stage == 11 && view.Ledger.Pending is { Step: "S02", Kind: "guest" }
+                            && view.FormatterGuest is null && view.FinalCompletion is null,
+                            "ORDER_CORRECTION_INSPECTION_STAGE");
                     if (view.Ledger.ImportedS01 is null)
                         return;
                     ContextFor(view).Descriptor.RequireEvidence(owner, importSource);
@@ -4887,6 +4894,8 @@ internal static partial class PersistenceBridgeProbe
                         var guest = view.FormatterGuest?.LatestGuestOutcome;
                         var reservation = guest?.Reservation ?? view.Ledger.Pending
                             ?? throw new InvalidOperationException("Formatter reservation missing.");
+                        if (inspectHistoricalCorrection)
+                            RestoreHistoricalCorrectionVerifierBytes(files, reservation);
                         ImportedPairVerification.RequireSnapshot(owner, RequireView(view.FormatterModel), files, "S02", reservation);
                         if (guest is not null)
                         {
@@ -4934,6 +4943,9 @@ internal static partial class PersistenceBridgeProbe
                         Sender.Tell(new Status.Failure(ex));
                     }
                 });
+                // Historical inspection can only replay and read state.
+                if (inspectHistoricalCorrection)
+                    return;
                 Command<Advance>(command =>
                 {
                     try
