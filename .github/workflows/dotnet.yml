@@ -11,6 +11,11 @@ on:
         default: both
         type: choice
         options: [linux, windows, both]
+      base_sha:
+        description: 'Optional exact reviewed base SHA for pre-PR formatter validation'
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: read
@@ -70,17 +75,17 @@ jobs:
 
       - name: Verify changed C# formatting and analyzers (production and tests)
         id: format-check
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.base_sha != '')
         shell: pwsh
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || inputs.base_sha }}
         run: ./scripts/quality/Invoke-HaMiFormat.ps1 -Base $env:BASE_SHA -Mode Check -SmokeIfEmpty
 
       - name: Generate formatting correction patch on failure (read-only CI)
         if: failure() && steps.format-check.outcome == 'failure'
         shell: pwsh
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || inputs.base_sha }}
         run: ./scripts/quality/Show-HaMiFormatPatch.ps1 -Base $env:BASE_SHA
 
       - name: Test HaMi formatter integration and source scope
@@ -304,17 +309,17 @@ jobs:
 
       - name: Verify changed C# formatting and analyzers (production and tests)
         id: format-check
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.base_sha != '')
         shell: pwsh
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || inputs.base_sha }}
         run: ./scripts/quality/Invoke-HaMiFormat.ps1 -Base $env:BASE_SHA -Mode Check -SmokeIfEmpty
 
       - name: Generate formatting correction patch on failure (read-only CI)
         if: failure() && steps.format-check.outcome == 'failure'
         shell: pwsh
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || inputs.base_sha }}
         run: ./scripts/quality/Show-HaMiFormatPatch.ps1 -Base $env:BASE_SHA
 
       - name: Test HaMi formatter integration and source scope
