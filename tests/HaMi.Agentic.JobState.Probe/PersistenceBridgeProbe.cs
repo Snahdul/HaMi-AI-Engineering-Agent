@@ -1766,12 +1766,26 @@ internal static partial class PersistenceBridgeProbe
         if (scenarios.Distinct(StringComparer.Ordinal).Count() != scenarios.Length)
             throw new InvalidOperationException("Duplicate bridge scenario.");
         string[] boundaries = ["s01-model", "s01-guest", "s02-guest", "final"];
+        // Independent expected inventory prevents a missing group from passing
+        // as an empty focused test.
+        var expectedCounts = new Dictionary<string, int>(StringComparer.Ordinal)
+        {
+            [ProbeTestPlan.JournalCore] = 6,
+            [ProbeTestPlan.JournalModel] = 6,
+            [ProbeTestPlan.JournalFormatter] = 6,
+            [ProbeTestPlan.JournalFinal] = 4,
+            [ProbeTestPlan.JournalAdmission] = 4
+        };
+        if (classified.Length != expectedCounts.Values.Sum()
+            || expectedCounts.Any(group => classified.Count(item => item.Group == group.Key) != group.Value)
+            || boundaries.Length != 4 || boundaries.Distinct(StringComparer.Ordinal).Count() != boundaries.Length)
+            throw new InvalidOperationException("Incomplete bridge scenario inventory.");
         // Preserve the original full-run scenario order. Group time is the sum
         // of active scenario durations, excluding intervening other groups.
-        var progress = classified.GroupBy(item => item.Group, StringComparer.Ordinal)
+        var progress = expectedCounts
             .Where(group => ProbeTestPlan.Includes(selected, group.Key))
             .ToDictionary(group => group.Key, group => (
-                Expected: group.Count() + (group.Key == ProbeTestPlan.JournalAdmission ? boundaries.Length : 0),
+                Expected: group.Value + (group.Key == ProbeTestPlan.JournalAdmission ? boundaries.Length : 0),
                 Completed: 0,
                 Elapsed: TimeSpan.Zero), StringComparer.Ordinal);
 
