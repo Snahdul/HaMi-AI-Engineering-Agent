@@ -37,12 +37,22 @@ jobs:
           fetch-depth: 0
 
       - name: Test conservative draft test selection
-        run: python3 scripts/quality/select-draft-tests.py --self-test
+        run: |
+          set -e
+          python3 scripts/quality/select-draft-tests.py --self-test
+          python3 scripts/quality/select-draft-tests.py --shadow-self-test
+          python3 scripts/quality/select-draft-tests.py --cumulative-self-test
+          python3 scripts/quality/draft-ci-reference.py --self-test
 
       - name: Select incremental Draft Linux tests
         id: test-scope
         if: github.event_name == 'pull_request' && github.event.pull_request.draft == true && github.event.action == 'synchronize' && !contains(github.event.pull_request.labels.*.name, 'ci:full')
-        run: python3 scripts/quality/select-draft-tests.py
+        # Shadow bootstrap: the legacy last-push selector cannot establish
+        # cumulative reference evidence. Do not authorize skips until the
+        # reviewed-base shadow pilot has demonstrated a real positive proof.
+        run: |
+          echo "Draft test profile: full (shadow bootstrap)"
+          echo "profile=full" >> "$GITHUB_OUTPUT"
 
       - name: Install .NET SDK from global.json
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
@@ -88,6 +98,9 @@ jobs:
 
       - name: Verify exclusive developer job ownership across processes (offline)
         run: dotnet run --project tests/HaMi.Agentic.JobState.Probe/HaMi.Agentic.JobState.Probe.csproj --configuration Release --no-build
+
+      - name: Measure offline platform contract (shadow)
+        run: dotnet run --project tests/HaMi.Agentic.JobState.Probe/HaMi.Agentic.JobState.Probe.csproj --configuration Release --no-build -- --platform-contract-self-test
 
       - name: Verify production-verify CLI dispatch reaches reviewed contract gate (offline)
         shell: bash

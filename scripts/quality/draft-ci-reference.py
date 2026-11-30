@@ -27,6 +27,7 @@ FULL_STEPS = (
     "Exercise detached multi-file development scope guard (offline)",
     "Validate System.CommandLine and actor-driven retry workflow (offline)",
     "Verify exclusive developer job ownership across processes (offline)",
+    "Measure offline platform contract (shadow)",
     "Verify production-verify CLI dispatch reaches reviewed contract gate (offline)",
     "Validate general C# sandbox runner input isolation (offline)",
     "Validate Docker Sandbox PoC preflight and report handling (offline)",
