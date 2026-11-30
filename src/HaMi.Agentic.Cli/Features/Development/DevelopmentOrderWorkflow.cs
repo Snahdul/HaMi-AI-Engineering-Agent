@@ -16,7 +16,8 @@ internal enum OrderWorkflowAction
     AcceptOrder,
     InspectCompletedOrder,
     ReviewRejectedModel,
-    ImportCalculator
+    ImportCalculator,
+    ReviewKnownFormatterFailure
 }
 
 // The replayed journal is the only workflow authority. This bounded pair

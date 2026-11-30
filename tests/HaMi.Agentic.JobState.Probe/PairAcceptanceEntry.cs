@@ -83,7 +83,8 @@ internal static class PairAcceptanceEntry
 
     // Explicit HaMi11-only storage proof with real historical bytes and a
     // disposable synthetic successor. Never writes the account order registry.
-    internal static async Task<int> TestImportStorageAsync(string hostRepository, string baselineRepository, string hostCommit)
+    internal static async Task<int> TestImportStorageAsync(string hostRepository, string baselineRepository, string hostCommit,
+        bool knownFailure = false)
     {
         hostRepository = Path.GetFullPath(hostRepository);
         await RequireHostAsync(hostRepository, hostCommit);
@@ -137,7 +138,7 @@ internal static class PairAcceptanceEntry
                 {
                     evidencePath = host.Database + FailedPairImport.Suffix;
                     (evidenceHash, journaled) = await PersistenceBridgeProbe.RecordImportFixtureAsync(
-                        host, owner, root, source, approval, baseline, baselineRepository);
+                        host, owner, root, source, approval, baseline, baselineRepository, knownFailure);
                     Reject(() => owner.StoreImportedCalculator(source));
                     await host.StopAsync();
                 }
@@ -159,13 +160,15 @@ internal static class PairAcceptanceEntry
                     rereadSource with { CalculatorSource = new byte[390] }));
                 using var host = await OrderJournalHost.OpenAsync(owner, first: false);
                 await PersistenceBridgeProbe.ReplayImportFixtureAsync(host, owner, root, rereadSource,
-                    journaled, evidencePath, baseline);
+                    journaled, evidencePath, baseline, knownFailure);
                 await host.StopAsync();
                 Reject(() => owner.RequireImportedCalculator(evidenceHash, rereadSource));
             }
 
             Console.WriteLine("PASS: real historical S01 persisted in isolated synthetic successor; reopened lease readback, duplicate and tamper rejection; no external dispatch.");
-            Console.WriteLine("PASS: imported S01, offline S02 model and two controlled guest receipts; terminal Akka replay, sequence 3, 930 s charged, no external dispatch; tampered evidence rejected.");
+            Console.WriteLine(knownFailure
+                ? "PASS: S02 known failure Akka replay, sequence 2, 510 s charged, FINAL reserve retained, no external dispatch; tampered evidence rejected."
+                : "PASS: imported S01, offline S02 model and two controlled guest receipts; terminal Akka replay, sequence 3, 930 s charged, no external dispatch; tampered evidence rejected.");
         }
         finally
         {

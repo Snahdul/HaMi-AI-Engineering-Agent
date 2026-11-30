@@ -21,8 +21,9 @@ internal static class Program
             || args.Length == 7 && args[0] == "pair-correction-resume")
             return await PersistenceBridgeProbe.RunImportedAcceptanceAsync(args);
 
-        if (args.Length == 4 && args[0] == "pair-acceptance-74-import-self-test")
-            return await PairAcceptanceEntry.TestImportStorageAsync(args[1], args[2], args[3]);
+        if (args.Length == 4 && args[0] is "pair-acceptance-74-import-self-test" or "pair-acceptance-74-import-failure-self-test")
+            return await PairAcceptanceEntry.TestImportStorageAsync(args[1], args[2], args[3],
+                knownFailure: args[0] == "pair-acceptance-74-import-failure-self-test");
 
         // Inspect only the historical, interrupted Issue #73 acceptance.
         if (args.Length == 5 && args[0] is "pair-acceptance-73-inspect" or "pair-acceptance-73-abandon")

@@ -79,7 +79,7 @@ internal sealed record DevelopmentOrderOperationLedger(
     OrderOperationReservation? LatestModelReservation = null, OrderOperationCompletion? LatestModelCompletion = null,
     OrderSoftStop? SoftStop = null, OrderS01Accepted? AcceptedS01 = null, OrderS02Accepted? AcceptedS02 = null,
     OrderAccepted? AcceptedOrder = null, OrderImportedS01? ImportedS01 = null,
-    OrderImportedPairAccepted? AcceptedImportedPair = null)
+    OrderImportedPairAccepted? AcceptedImportedPair = null, OrderKnownFormatterFailure? KnownFormatterFailure = null)
 {
     internal int Models => S01Models + S02Models;
     internal int Guests => S01Guests + S02Guests + FinalGuests;
@@ -161,6 +161,9 @@ internal sealed record DevelopmentOrderOperationLedger(
     // eligible operation that cannot fit may produce the durable stop event.
     internal string? BudgetDenial(string jobId, OrderOperationLimits limits, OrderOperationReservation reservation)
     {
+        // S02 introduces a known-failure review boundary; S03 must explicitly
+        // admit a correction. No existing reservation path may bypass it.
+        OrderCheck.Require(KnownFormatterFailure is null, "ORDER_KNOWN_FAILURE_REVIEW_REQUIRED");
         if (FailedPairImport.IsCorrectionBudget(limits))
             OrderCheck.Require(CurrentLimits == limits && ImportedS01 is { } imported
                 && imported.JobId == jobId && imported.ArchiveHash == ArchiveHash
@@ -413,6 +416,32 @@ internal sealed record DevelopmentOrderOperationLedger(
         return Settle(new(2, reservation.OperationId, evidenceHash, "succeeded", outcome.ObservedUtcTicks))
             with
         { LatestGuestOutcome = outcome };
+    }
+
+    // Bounded imported-S01 path only. The host checks protected receipt,
+    // candidate bytes and snapshot before append/reuse. No budget is refunded.
+    internal DevelopmentOrderOperationLedger CompleteKnownFormatterFailure(DevelopmentOrderClaim claim,
+        OrderKnownFormatterFailure known)
+    {
+        var reservation = Pending ?? throw new InvalidOperationException("ORDER_KNOWN_FAILURE_PENDING");
+        var imported = ImportedS01 ?? throw new InvalidOperationException("ORDER_IMPORTED_PREDECESSOR_NOT_ENABLED");
+        var candidate = LatestCandidate ?? throw new InvalidOperationException("ORDER_KNOWN_FAILURE_CANDIDATE");
+        int candidateSequence = candidate.ValidateBinding(claim);
+        candidate.RequireFormatterInput(claim, imported);
+        OrderCheck.Require(CurrentLimits is { } limits && FailedPairImport.IsCorrectionBudget(limits)
+            && ArchiveHash == claim.ArchiveHash && PolicyHash == claim.Binding.PolicyHash
+            && Sequence == 2 && candidateSequence == 1 && Models == 1 && Guests == 1
+            && S02Models == 1 && S02Guests == 1 && FinalGuests == 0 && ReservedSeconds == 510
+            && reservation.OperationId == OperationId(claim.JobId, Sequence)
+            && LatestModelReservation?.OperationId == candidate.OperationId
+            && LatestModelCompletion is { Outcome: "succeeded" } model && model.OperationId == candidate.OperationId
+            && LatestGuestOutcome is null && KnownFormatterFailure is null && AcceptedImportedPair is null
+            && AcceptedS01 is null && AcceptedS02 is null && AcceptedOrder is null
+            && BudgetStop is null && SoftStop is null, "ORDER_KNOWN_FAILURE_STATE");
+        known.Validate(claim, reservation, candidate);
+        string evidenceHash = DevelopmentJobState.Hash(Encoding.UTF8.GetBytes(known.Encode()));
+        return Settle(new(2, reservation.OperationId, evidenceHash, "failed", known.Failure.ObservedUtcTicks))
+            with { KnownFormatterFailure = known };
     }
 
     // Pure event fold: never reads files, performs verification or dispatches.

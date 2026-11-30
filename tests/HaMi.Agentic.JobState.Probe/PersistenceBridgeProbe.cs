@@ -4731,6 +4731,7 @@ internal static partial class PersistenceBridgeProbe
     private sealed record RecordFormatter(string Event);
     private sealed record AdmitPair(OrderOperationReservation Request);
     private sealed record RecordFormatterGuest(OrderGuestOutcome Outcome);
+    private sealed record RecordFormatterFailure(OrderGuestFailure Failure);
     private sealed record AcceptFormatter;
     private sealed record RecordIntegrationGuest(OrderGuestOutcome Outcome);
     private sealed record AcceptOrder;
@@ -4886,6 +4887,12 @@ internal static partial class PersistenceBridgeProbe
                     if (view.Ledger.ImportedS01 is null)
                         return;
                     ContextFor(view).Descriptor.RequireEvidence(owner, importSource);
+                    if (view.Ledger.KnownFormatterFailure is { } known)
+                    {
+                        OrderCheck.Require(view.Stage == 17, "ORDER_KNOWN_FAILURE_REPLAY_STAGE");
+                        RequireKnownFailure(view, known);
+                        return;
+                    }
                     if (view.Stage is 9 or 10)
                         DevelopmentOrderModelReconciliation.Observe(owner, view.Ledger, ContextFor(view));
                     if (view.Stage >= 11)
@@ -4916,6 +4923,17 @@ internal static partial class PersistenceBridgeProbe
                                     RequireView(view.FinalCompletion), FinalFiles(view), "FINAL", ObserveImportedGuest(final));
                         }
                     }
+                }
+
+                void RequireKnownFailure(BridgeState view, OrderKnownFormatterFailure known)
+                {
+                    var candidate = view.Ledger.LatestCandidate ?? throw new InvalidOperationException("Candidate missing.");
+                    ImportedPairVerification.RequireSnapshot(owner, RequireView(view.FormatterModel),
+                        FormatterFiles(view), "S02", known.Failure.Reservation);
+                    // The immutable live receipt is created only after the runner
+                    // confirms removal independently. Re-read it, not raw logs.
+                    OrderCheck.Require(known == OrderKnownFormatterFailure.FromProtected(owner, candidate, known.Failure),
+                        "ORDER_KNOWN_FAILURE_READBACK");
                 }
 
                 void AppendImported(string evt, BridgeState next)
@@ -5073,6 +5091,23 @@ internal static partial class PersistenceBridgeProbe
                 {
                     try { RecordImportedGuest(command.Outcome, 11); }
                     catch (Exception ex) when (ex is InvalidOperationException or IOException) { Sender.Tell(new Status.Failure(ex)); }
+                });
+                Command<RecordFormatterFailure>(command =>
+                {
+                    try
+                    {
+                        OrderCheck.Require(recovered && state.Stage == 11 && state.Ledger.Pending == command.Failure.Reservation,
+                            "ORDER_KNOWN_FAILURE_RECORD");
+                        var candidate = state.Ledger.LatestCandidate ?? throw new InvalidOperationException("Candidate missing.");
+                        var known = OrderKnownFormatterFailure.FromProtected(owner, candidate, command.Failure);
+                        RequireKnownFailure(state, known);
+                        string evt = known.Encode();
+                        AppendImported(evt, Next(state, evt));
+                    }
+                    catch (Exception ex) when (ex is InvalidOperationException or IOException or System.Text.Json.JsonException)
+                    {
+                        Sender.Tell(new Status.Failure(ex));
+                    }
                 });
                 Command<RecordIntegrationGuest>(command =>
                 {
@@ -5651,6 +5686,12 @@ internal static partial class PersistenceBridgeProbe
                         Stage = decision.Ledger.Pending is null ? previous.Stage : previous.Stage + 1,
                         Ledger = decision.Ledger
                     };
+                }
+                if (previous.Stage == 11 && OrderKnownFormatterFailure.IsEvent(evt))
+                {
+                    var failed = previous.Ledger.CompleteKnownFormatterFailure(claim, OrderKnownFormatterFailure.Decode(evt));
+                    _ = DevelopmentOrderWorkflow.Select(claim, failed);
+                    return previous with { Stage = 17, Ledger = failed };
                 }
                 if (previous.Stage is 11 or 14)
                 {

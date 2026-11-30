@@ -186,7 +186,19 @@ internal static partial class PersistenceBridgeProbe
                         Console.WriteLine(FormattableString.Invariant($"CORRECTION_GUEST_PHASE: {phase}; {sandbox}; elapsedMs={elapsed}; exit={exit}")),
                     CancellationToken.None);
                 if (result is GuestRunFailed failed)
+                {
                     Console.WriteLine($"CORRECTION_GUEST_FAILED: step={step}; kind={failed.Failure.Kind}; report={failed.Failure.ReportHash}");
+                    if (step == "S02")
+                    {
+                        var candidate = current.Ledger.LatestCandidate ?? throw new InvalidOperationException("Candidate missing.");
+                        var known = OrderKnownFormatterFailure.FromProtected(owner, candidate, failed.Failure);
+                        var expectedFailure = current.Ledger.CompleteKnownFormatterFailure(claim, known);
+                        current = await AskAsync(new RecordFormatterFailure(failed.Failure));
+                        OrderCheck.Require(current.Ledger == expectedFailure, "ORDER_KNOWN_FAILURE_ACK");
+                        Console.WriteLine("CORRECTION_KNOWN_FAILURE: " + known.Feedback);
+                        return;
+                    }
+                }
                 var guest = ReservedGuestResults.RequireSuccess(result);
                 var expected = current.Ledger.CompleteGuest(guest);
                 current = await AskAsync(step == "S02" ? (object)new RecordFormatterGuest(guest) : new RecordIntegrationGuest(guest));

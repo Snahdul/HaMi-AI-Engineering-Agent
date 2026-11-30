@@ -115,11 +115,14 @@ internal static class ImportedPairVerification
         if (ledger.Sequence == 1)
             return Boundary(folded, OrderWorkflowAction.VerifyFormatter);
         var formatter = ledger.AcceptedImportedPair?.FormatterGuest ?? ledger.LatestGuestOutcome;
-        var formatterRequest = ledger.Sequence == 2 && ledger.Pending is not null ? ledger.Pending : formatter?.Reservation;
+        var formatterRequest = ledger.Sequence == 2 && ledger.Pending is not null ? ledger.Pending
+            : ledger.KnownFormatterFailure?.Failure.Reservation ?? formatter?.Reservation;
         folded = folded.ReserveWithRequiredWork(claim.JobId, limits,
             formatterRequest ?? throw new InvalidOperationException("Formatter reservation missing."), RequiredAfter("S02", "guest"));
         if (ledger.Sequence == 2 && ledger.Pending is not null)
             return Match(folded, OrderWorkflowAction.ReconcilePending);
+        if (ledger.KnownFormatterFailure is { } known)
+            return Match(folded.CompleteKnownFormatterFailure(claim, known), OrderWorkflowAction.ReviewKnownFormatterFailure);
         folded = folded.CompleteGuest(formatter ?? throw new InvalidOperationException("Formatter outcome missing."));
         if (ledger.AcceptedImportedPair is not { } pair)
             return Match(folded, OrderWorkflowAction.AcceptFormatter);
