@@ -12,6 +12,10 @@ using Microsoft.Data.Sqlite;
 internal static partial class PersistenceBridgeProbe
 {
     internal const int Issue = 900001;
+    // Pair recovery includes real Git, SQLite and process restarts on CI.
+    // Leave wall-clock headroom in the disposable approval only; negative
+    // budget fixtures below request explicitly unaffordable work.
+    private const int PairFixtureWindowSeconds = 300;
     private static readonly TimeSpan Deadline = TimeSpan.FromSeconds(45);
     private static readonly byte[] AcceptedBytes = Encoding.UTF8.GetBytes("synthetic accepted S01");
     private static readonly string AcceptedHash = DevelopmentJobState.Hash(AcceptedBytes);
@@ -2553,8 +2557,9 @@ internal static partial class PersistenceBridgeProbe
         using var buffer = new MemoryStream();
         policyStream.CopyTo(buffer);
         var policyNode = JsonNode.Parse(Encoding.UTF8.GetString(buffer.ToArray()))!.AsObject();
-        // Only this disposable process fixture uses a tighter initial window.
-        policyNode["defaults"]!["elapsedSeconds"] = 120;
+        // Keep the original synthetic ledger-only fixture limits. The
+        // Git-bound pair fixture needs room for real platform startup/replay.
+        policyNode["defaults"]!["elapsedSeconds"] = gitBaseline is null ? 120 : PairFixtureWindowSeconds;
         if (safetyReserveSeconds is int safetySeconds)
             policyNode["safetyReserveSeconds"] = safetySeconds;
         var policy = DevelopmentOrderBudgetPolicy.Parse(Encoding.UTF8.GetBytes(policyNode.ToJsonString()));
@@ -2614,7 +2619,7 @@ internal static partial class PersistenceBridgeProbe
             ? mode[finalModePrefix.Length..] : "completed";
         bool successfulFormatter = continuous || mode == "bridge-model-resume-accepted" || finalCrash != "completed"
             || generateAfterExtension || pairStopStage is 10 or 13;
-        int expectedFormatterModelCharges = generateAfterExtension ? 160 : 70;
+        int expectedFormatterModelCharges = generateAfterExtension ? 60 + PairFixtureWindowSeconds : 70;
         int expectedPairCharges = expectedFormatterModelCharges + 10;
         bool calculatorScenario = pairStopStage != 0 || successfulFormatter || mode is "bridge-model-accepted"
             or "bridge-model-verified" or "bridge-model-resume-verified" || mode.StartsWith(formatterModePrefix, StringComparison.Ordinal);
@@ -2813,11 +2818,12 @@ internal static partial class PersistenceBridgeProbe
                     if (calculatorScenario)
                     {
                         if (pairStopStage == 1)
-                            return await StopPairBoundaryAsync(reservation with { ReservedSeconds = 100 });
+                            return await StopPairBoundaryAsync(reservation with { ReservedSeconds = limits.Seconds });
                         _ = await DevelopmentOrderAdmission.AdmitDecisionAsync(claim, current.Ledger, reservation,
                             PairRequiredAfter(1, policy), PersistPairAdmission);
                         if (current.Stage != 2 || current.Ledger.Pending != reservation)
-                            throw new InvalidOperationException("Calculator model was not admitted.");
+                            throw new InvalidOperationException(FormattableString.Invariant(
+                                $"Calculator model was not admitted: hard={current.Ledger.BudgetStop?.Reason ?? "none"}; soft={current.Ledger.SoftStop?.Reason ?? "none"}; windowSeconds={limits.Seconds}; remainingMs={current.Ledger.Remaining(limits, reservation.ObservedUtcTicks).TotalMilliseconds:F0}."));
                     }
                     else
                         current = await AdvanceAsync(DevelopmentOrderOperationLedger.EncodeReservation(reservation), 2);
@@ -2863,7 +2869,7 @@ internal static partial class PersistenceBridgeProbe
                         CreateCalculatorStage(root, owner, model);
                         var guest = DevelopmentOrderCalculatorVerifier.ProposeGuest(owner, model, 30, DateTime.UtcNow.Ticks);
                         if (pairStopStage == 7)
-                            return await StopPairBoundaryAsync(guest with { ReservedSeconds = 100 });
+                            return await StopPairBoundaryAsync(guest with { ReservedSeconds = limits.Seconds });
                         string source = Path.Combine(Path.GetTempPath(), "hami-calculator-recovery-" + Guid.NewGuid().ToString("N"));
                         Directory.CreateDirectory(source);
                         try
@@ -3401,7 +3407,7 @@ internal static partial class PersistenceBridgeProbe
                     var resumedObservation = DevelopmentOrderCompletion.ObserveModel(owner, current.Ledger);
                     var prepared = DevelopmentOrderFormatterVerifier.Prepare(owner, resumedInput, current.Ledger, afterExtensionInputs);
                     if (current.Stage != 10 || current.Ledger.BudgetRevision != 2 || current.Ledger.Sequence != 3
-                        || current.Ledger.ReservedSeconds != 160 || current.Ledger.Models != 2 || current.Ledger.Guests != 1
+                        || current.Ledger.ReservedSeconds != expectedFormatterModelCharges || current.Ledger.Models != 2 || current.Ledger.Guests != 1
                         || current.Ledger.StartedUtcTicks != originalAcceptance.StartedUtcTicks
                         || current.Ledger.AcceptedS01 != accepted || resumedObservation.Status != OrderModelRecoveryStatus.Generated
                         || !prepared["PairCalculator.cs"].AsSpan().SequenceEqual(owner.RequireOrderCandidate(accepted.Candidate))
@@ -3742,7 +3748,7 @@ internal static partial class PersistenceBridgeProbe
 
                     if (pairStopStage == 13)
                         return await StopPairBoundaryAsync(DevelopmentOrderIntegrationVerifier.ProposeGuest(owner,
-                            pairHistory, pairObservation, 100, DateTime.UtcNow.Ticks));
+                            pairHistory, pairObservation, limits.Seconds, DateTime.UtcNow.Ticks));
                     await TestIntegrationSnapshotAsync(owner, pairHistory, pairObservation, root, database, finalCrash,
                         request => DevelopmentOrderAdmission.AdmitDecisionAsync(claim, current.Ledger, request, [], PersistIntegration),
                         outcome => DevelopmentOrderCompletion.RecordGuestAsync(claim, current.Ledger, outcome, CompleteIntegration));
@@ -3873,7 +3879,7 @@ internal static partial class PersistenceBridgeProbe
                     if (await ReadAsync() != current || File.Exists(database + ".guest-dispatch-5"))
                         throw new InvalidOperationException("Formatter guest recovery mutated journal.");
                     Console.WriteLine("BRIDGE_PHASE: S02 guest " + (success ? "completed" : "pending blocked")
-                        + " recovered after process kill; 80s charge and exact protected evidence retained.");
+                        + FormattableString.Invariant($" recovered after process kill; {expectedPairCharges}s charge and exact protected evidence retained."));
                     Console.WriteLine("BRIDGE_CALCULATOR_RECOVERED");
                     return 0;
                 }
@@ -3972,7 +3978,7 @@ internal static partial class PersistenceBridgeProbe
 
                         if (pairStopStage == 10)
                             return await StopPairBoundaryAsync(DevelopmentOrderFormatterVerifier.ProposeGuest(owner,
-                                beforeFormatter, completedFormatter.Ledger, recoveredInputs, 100, DateTime.UtcNow.Ticks));
+                                beforeFormatter, completedFormatter.Ledger, recoveredInputs, limits.Seconds, DateTime.UtcNow.Ticks));
                         await TestFormatterSnapshotAsync(owner, beforeFormatter, completedFormatter.Ledger, recoveredInputs,
                             root, database, successfulFormatter,
                             request => DevelopmentOrderAdmission.AdmitDecisionAsync(claim, current.Ledger, request,
@@ -4138,9 +4144,21 @@ internal static partial class PersistenceBridgeProbe
 
                 if (formatterCrash is "budget-hard" or "budget-soft")
                 {
-                    int seconds = formatterCrash == "budget-hard" ? 100
-                        : limits.Seconds - acceptedState.Ledger.ReservedSeconds - acceptedState.Ledger.FinalReserveSeconds - 1;
-                    var stopRequest = actualRequest with { ReservedSeconds = seconds, ObservedUtcTicks = DateTime.UtcNow.Ticks };
+                    long observedAt = DateTime.UtcNow.Ticks;
+                    int availableSeconds = Math.Min(limits.Seconds - acceptedState.Ledger.ReservedSeconds,
+                        (int)acceptedState.Ledger.Remaining(limits, observedAt).TotalSeconds);
+                    // Hard stop exceeds the charged window. Soft stop admits
+                    // the immediate request plus FINAL, but not the mandatory
+                    // S02 guest; use the same observation for both checks.
+                    int seconds = formatterCrash == "budget-hard" ? limits.Seconds
+                        : availableSeconds - acceptedState.Ledger.FinalReserveSeconds - 1;
+                    if (seconds <= 0)
+                        throw new InvalidOperationException("Pair budget stop fixture has no remaining test window.");
+                    var stopRequest = actualRequest with { ReservedSeconds = seconds, ObservedUtcTicks = observedAt };
+                    string? hardDenial = acceptedState.Ledger.BudgetDenial(claim.JobId, limits, stopRequest);
+                    string? softDenial = acceptedState.Ledger.SoftStopDenial(claim.JobId, limits, stopRequest, formatterRequired);
+                    if (hardDenial != (formatterCrash == "budget-hard" ? "time" : null) || softDenial != "time")
+                        throw new InvalidOperationException("Pair budget stop fixture did not establish its intended boundary.");
                     var stopped = await DevelopmentOrderAdmission.AdmitDecisionAsync(claim, acceptedState.Ledger,
                         stopRequest, formatterRequired, PersistFormatter);
                     if (current.Stage != 8 || current.FormatterInputState != acceptedState.Ledger
@@ -4701,7 +4719,8 @@ internal static partial class PersistenceBridgeProbe
     {
         var next = ledger.BudgetRevision switch
         {
-            0 => (ledger.CurrentLimits ?? throw new InvalidOperationException("Pair limits missing.")) with { Seconds = 121 },
+            0 => (ledger.CurrentLimits ?? throw new InvalidOperationException("Pair limits missing.")) with
+            { Seconds = PairFixtureWindowSeconds + 1 },
             1 => policy.Maximums,
             _ => throw new InvalidOperationException("Unexpected pair extension revision.")
         };
