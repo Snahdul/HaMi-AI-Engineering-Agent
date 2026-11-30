@@ -1,3 +1,5 @@
+using System.Diagnostics;
+
 internal static class ProbeTestPlan
 {
     internal const string Profile = "profile-abandonment";
@@ -18,6 +20,14 @@ internal static class ProbeTestPlan
     ];
 
     internal static bool Includes(string? selected, string group) => selected is null || selected == group;
+
+    internal static async Task RunGroupAsync(string group, Func<Task> run)
+    {
+        Console.WriteLine("PROBE_GROUP_START: " + group);
+        var elapsed = Stopwatch.StartNew();
+        await run();
+        Console.WriteLine(FormattableString.Invariant($"PROBE_GROUP_PASS: {group}; elapsedMs={elapsed.ElapsedMilliseconds}"));
+    }
 
     internal static string ScenarioGroup(string scenario) => scenario switch
     {

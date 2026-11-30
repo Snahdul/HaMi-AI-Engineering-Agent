@@ -1745,12 +1745,15 @@ internal static partial class PersistenceBridgeProbe
     {
         if (ProbeTestPlan.Includes(selected, ProbeTestPlan.ModelDispatch))
         {
-            await DevelopmentAiGenerator.SelfTestS01Async();
-            await DevelopmentAiGenerator.SelfTestS02Async();
-            await TestModelDispatchAsync(prefix);
+            await ProbeTestPlan.RunGroupAsync(ProbeTestPlan.ModelDispatch, async () =>
+            {
+                await DevelopmentAiGenerator.SelfTestS01Async();
+                await DevelopmentAiGenerator.SelfTestS02Async();
+                await TestModelDispatchAsync(prefix);
+            });
         }
         if (ProbeTestPlan.Includes(selected, ProbeTestPlan.GuestCapture))
-            await TestLiveGuestCaptureAsync(prefix);
+            await ProbeTestPlan.RunGroupAsync(ProbeTestPlan.GuestCapture, () => TestLiveGuestCaptureAsync(prefix));
         string[] scenarios = [ "accepted", "unknown", "failed", "guest", "guest-unknown", "guest-orphan",
             "model-receipt", "model-orphan", "model-checkpoint", "model-generated", "model-rejected", "model-rejected-orphan", "model-accepted", "model-verified", "soft-stop",
             "model-formatter-receipt", "model-formatter-orphan", "model-formatter-checkpoint",
@@ -1762,12 +1765,45 @@ internal static partial class PersistenceBridgeProbe
         var classified = scenarios.Select(scenario => (Scenario: scenario, Group: ProbeTestPlan.ScenarioGroup(scenario))).ToArray();
         if (scenarios.Distinct(StringComparer.Ordinal).Count() != scenarios.Length)
             throw new InvalidOperationException("Duplicate bridge scenario.");
+        string[] boundaries = ["s01-model", "s01-guest", "s02-guest", "final"];
+        // Preserve the original full-run scenario order. Group time is the sum
+        // of active scenario durations, excluding intervening other groups.
+        var progress = classified.GroupBy(item => item.Group, StringComparer.Ordinal)
+            .Where(group => ProbeTestPlan.Includes(selected, group.Key))
+            .ToDictionary(group => group.Key, group => (
+                Expected: group.Count() + (group.Key == ProbeTestPlan.JournalAdmission ? boundaries.Length : 0),
+                Completed: 0,
+                Elapsed: TimeSpan.Zero), StringComparer.Ordinal);
+
+        Stopwatch BeginScenario(string group, string scenario)
+        {
+            var state = progress[group];
+            if (state.Completed >= state.Expected)
+                throw new InvalidOperationException("Unexpected bridge scenario: " + scenario);
+            if (state.Completed == 0)
+                Console.WriteLine("PROBE_GROUP_START: " + group);
+            Console.WriteLine("PROBE_SCENARIO_START: " + group + "/" + scenario);
+            return Stopwatch.StartNew();
+        }
+
+        void CompleteScenario(string group, string scenario, Stopwatch elapsed)
+        {
+            elapsed.Stop();
+            var state = progress[group];
+            state.Completed++;
+            state.Elapsed += elapsed.Elapsed;
+            progress[group] = state;
+            Console.WriteLine(FormattableString.Invariant($"PROBE_SCENARIO_PASS: {group}/{scenario}; elapsedMs={elapsed.ElapsedMilliseconds}"));
+            if (state.Completed == state.Expected)
+                Console.WriteLine(FormattableString.Invariant($"PROBE_GROUP_PASS: {group}; elapsedMs={(long)state.Elapsed.TotalMilliseconds}; scenarios={state.Completed}"));
+        }
+
         foreach (var item in classified)
         {
             if (!ProbeTestPlan.Includes(selected, item.Group))
                 continue;
             string scenario = item.Scenario;
-            var elapsed = Stopwatch.StartNew();
+            var elapsed = BeginScenario(item.Group, scenario);
             bool unknown = scenario == "unknown";
             bool failed = scenario == "failed";
             bool guest = scenario == "guest";
@@ -2173,16 +2209,16 @@ internal static partial class PersistenceBridgeProbe
             {
                 DeleteCalculatorFixture(root);
             }
-            Console.WriteLine(FormattableString.Invariant($"PROBE_SCENARIO_PASS: {item.Group}/{scenario}; elapsedMs={elapsed.ElapsedMilliseconds}"));
+            CompleteScenario(item.Group, scenario, elapsed);
         }
 
         // Other actual pair boundaries use the same guarded admission fold.
         // Each fixture stops at its target without attempting an extension.
-        foreach (string boundary in new[] { "s01-model", "s01-guest", "s02-guest", "final" })
+        foreach (string boundary in boundaries)
         {
             if (!ProbeTestPlan.Includes(selected, ProbeTestPlan.JournalAdmission))
                 continue;
-            var elapsed = Stopwatch.StartNew();
+            var elapsed = BeginScenario(ProbeTestPlan.JournalAdmission, boundary);
             string root = Path.Combine(Path.GetTempPath(), prefix + Guid.NewGuid().ToString("N"));
             _ = DevelopmentJobStateRoot.OpenOrderProbeFixture(root, create: true);
             try
@@ -2262,11 +2298,14 @@ internal static partial class PersistenceBridgeProbe
             {
                 DeleteCalculatorFixture(root);
             }
-            Console.WriteLine(FormattableString.Invariant($"PROBE_SCENARIO_PASS: {ProbeTestPlan.JournalAdmission}/{boundary}; elapsedMs={elapsed.ElapsedMilliseconds}"));
+            CompleteScenario(ProbeTestPlan.JournalAdmission, boundary, elapsed);
         }
 
+        if (progress.Values.Any(state => state.Completed != state.Expected))
+            throw new InvalidOperationException("Incomplete bridge group execution.");
         if (ProbeTestPlan.Includes(selected, ProbeTestPlan.JournalEfficiency))
-            await MeasurePairRecoveryAsync(prefix, start, expectOwnership);
+            await ProbeTestPlan.RunGroupAsync(ProbeTestPlan.JournalEfficiency,
+                () => MeasurePairRecoveryAsync(prefix, start, expectOwnership));
         // The historical summary describes the complete suite only.
         if (selected is not null)
             return;

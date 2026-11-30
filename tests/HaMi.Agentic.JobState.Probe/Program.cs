@@ -240,11 +240,14 @@ internal static class Program
         Console.WriteLine("PROBE_START: " + (selected ?? "full"));
         if (ProbeTestPlan.Includes(selected, ProbeTestPlan.Profile))
         {
-            PairAcceptanceProfile.SelfTest();
-            await PersistenceBridgeProbe.SelfTestAbandonmentAsync();
+            await ProbeTestPlan.RunGroupAsync(ProbeTestPlan.Profile, async () =>
+            {
+                PairAcceptanceProfile.SelfTest();
+                await PersistenceBridgeProbe.SelfTestAbandonmentAsync();
+            });
         }
         if (ProbeTestPlan.Includes(selected, ProbeTestPlan.Ownership))
-            await RunOwnershipAsync();
+            await ProbeTestPlan.RunGroupAsync(ProbeTestPlan.Ownership, RunOwnershipAsync);
         if (selected is not (ProbeTestPlan.Profile or ProbeTestPlan.Ownership))
             await PersistenceBridgeProbe.RunAsync(Prefix, Start,
                 (root, expected) => ExpectProbeAsync(root, expected, "bridge-probe"), selected);
