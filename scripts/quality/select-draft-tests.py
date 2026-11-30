@@ -462,7 +462,21 @@ def cumulative_self_test():
         write("unknown.txt", b"baseline\n")
         write(".github/workflows/dotnet.yml", b"fixture workflow\n")
         write("scripts/quality/draft-test-impact.v1.json", matrix)
+        for name in ("select-draft-tests.py", "draft-ci-reference.py"):
+            write("scripts/quality/" + name, Path(__file__).with_name(name).read_bytes())
         base = commit("base")
+        require(callable(reviewed_adapter(base, run)))
+
+        def wrong_adapter(*args):
+            data = run(*args)
+            return data + b"# changed\n" if args[-1].endswith(":scripts/quality/draft-ci-reference.py") else data
+
+        try:
+            reviewed_adapter(base, wrong_adapter)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Unreviewed adapter accepted")
         run("checkout", "-b", "candidate")
         write(path, b"green\n")
         green = commit("green")
@@ -590,6 +604,10 @@ def main():
     if sys.argv[1:] == ["--self-test"]:
         self_test()
         return
+    if sys.argv[1:]:
+        # Unknown or malformed explicit modes must never reach the active
+        # default selector or write a profile into GITHUB_OUTPUT.
+        sys.exit(2)
     try:
         event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
         profile = classify(os.environ["GITHUB_EVENT_NAME"], event)
