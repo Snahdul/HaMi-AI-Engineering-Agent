@@ -199,6 +199,118 @@ def observe(run_id, pr_number, api):
                 "rejectionStage": stage, "rejectionKind": kind}
 
 
+
+# A bounded, deliberately conservative history window. Missing/deleted runs,
+# ambiguous PR identity or any retry/interruption cause full fallback.
+# This is an observation, not an authorization to skip a CI gate.
+MAX_HISTORY_DISTANCE = 20
+
+
+def run_identity(run, pr_number=None):
+    require(positive_id(run["id"]) and positive_id(run["run_number"])
+            and run["workflow_id"] == WORKFLOW_ID
+            and run["path"].split("@", 1)[0] == WORKFLOW_PATH
+            and identity(run["repository"]) and identity(run["head_repository"])
+            and run["event"] == "pull_request" and run["run_attempt"] == 1)
+    prs = run["pull_requests"]
+    require(len(prs) == 1 and positive_id(prs[0]["number"]))
+    pr = prs[0]
+    require(pr_number is None or pr["number"] == pr_number)
+    require(pr["head"]["repo"]["id"] == REPOSITORY_ID
+            and pr["base"]["repo"]["id"] == REPOSITORY_ID
+            and pr["base"]["ref"] == "main")
+    head, base = pr["head"]["sha"], pr["base"]["sha"]
+    require(sha(head) and sha(base) and run["head_sha"] == head)
+    return (run["id"], run["run_number"], pr["number"], head, base,
+            run["status"], run["conclusion"])
+
+
+def observe_history(reference_id, current_id, pr_number, api):
+    stage = "reference"
+    try:
+        require(all(positive_id(value) for value in (reference_id, current_id, pr_number))
+                and reference_id != current_id)
+        reference = observe(reference_id, pr_number, api)
+        require(reference["observation"] == "full-linux-run")
+        prefix = f"repos/{REPOSITORY}"
+        stage = "current-run"
+        current = run_identity(api(f"{prefix}/actions/runs/{current_id}"), pr_number)
+        require(current[0] == current_id and current[4] == reference["base"]
+                and current[3] != reference["head"]
+                and current[5:] == ("in_progress", None))
+        first, last = reference["runNumber"], current[1]
+        stage = "history-window"
+        require(0 < last - first <= MAX_HISTORY_DISTANCE)
+
+        def inventory():
+            response = api(f"{prefix}/actions/workflows/{WORKFLOW_ID}/runs?per_page=100&page=1")
+            runs = response["workflow_runs"]
+            require(type(response["total_count"]) is int
+                    and len(runs) <= 100 and response["total_count"] >= len(runs))
+            require(all(positive_id(run["run_number"]) and positive_id(run["id"]) for run in runs))
+            numbers = [run["run_number"] for run in runs]
+            ids = [run["id"] for run in runs]
+            require(len(numbers) == len(set(numbers)) and len(ids) == len(set(ids)))
+            selected = {run["run_number"]: run_identity(run)
+                        for run in runs if first <= run["run_number"] <= last}
+            require(set(selected) == set(range(first, last + 1)))
+            require(selected[first] == (reference_id, first, pr_number, reference["head"],
+                                        reference["base"], "completed", "success"))
+            require(selected[last] == current)
+            return selected
+
+        stage = "history-inventory"
+        initial = inventory()
+        previous = reference["head"]
+        qualified = [reference_id]
+
+        def ancestor(older, newer):
+            if older == newer:
+                return
+            result = api(f"{prefix}/compare/{older}...{newer}")
+            require(result["status"] == "ahead" and result["behind_by"] == 0
+                    and result["base_commit"]["sha"] == older
+                    and result["merge_base_commit"]["sha"] == older)
+
+        for number in range(first + 1, last):
+            stage = "intervening-run"
+            run = initial[number]
+            # Even unrelated runs must have an unambiguous identity and be
+            # terminal, successful first attempts in this conservative pilot.
+            require(run[5:] == ("completed", "success"))
+            if run[2] != pr_number:
+                continue
+            stage = "intervening-full-coverage"
+            proof = observe(run[0], pr_number, api)
+            require(proof["observation"] == "full-linux-run"
+                    and proof["runNumber"] == number and proof["head"] == run[3]
+                    and proof["base"] == reference["base"] == run[4])
+            stage = "intervening-ancestry"
+            ancestor(previous, run[3])
+            previous = run[3]
+            qualified.append(run[0])
+        stage = "current-ancestry"
+        ancestor(previous, current[3])
+        stage = "history-stability"
+        require(inventory() == initial)
+        require(run_identity(api(f"{prefix}/actions/runs/{current_id}"), pr_number) == current)
+        return {"mode": "shadow", "observation": "qualified-history-window",
+                "referenceRunId": reference_id, "currentRunId": current_id,
+                "referenceRunNumber": first, "currentRunNumber": last,
+                "qualifiedRunIds": qualified, "base": reference["base"],
+                "head": reference["head"], "merge": reference["merge"],
+                "tree": reference["tree"], "currentHead": current[3],
+                "profile": "full", "conclusion": "success",
+                "historyComplete": True, "historyInterrupted": False,
+                "selectionAuthorized": False}
+    except (KeyError, TypeError, AttributeError, IndexError, OSError, ValueError,
+            OverflowError, subprocess.SubprocessError):
+        return {"mode": "shadow", "observation": "unqualified-history",
+                "profile": "full", "historyComplete": False,
+                "historyInterrupted": None, "selectionAuthorized": False,
+                "rejectionStage": stage}
+
+
 def github_read(endpoint, raw=False):
     # All endpoints are constructed from fixed repository identity, validated
     # numeric IDs and SHA values. No URL from an API response is followed here.
@@ -289,11 +401,80 @@ def self_test():
     print("PASS: CI run, complete Linux steps, checkout merge identity and fail-closed evidence.")
 
 
+    # A positive complete history window and conservative rejection fixtures.
+    current = copy.deepcopy(run)
+    current.update(id=12, run_number=22, status="in_progress", conclusion=None,
+                   head_sha="9" * 40)
+    current["pull_requests"][0]["head"]["sha"] = current["head_sha"]
+    unrelated = copy.deepcopy(run)
+    unrelated.update(id=11, run_number=21)
+    unrelated["pull_requests"][0]["number"] = 8
+    current_endpoint = f"{prefix}/actions/runs/12"
+    history_endpoint = f"{prefix}/actions/workflows/{WORKFLOW_ID}/runs?per_page=100&page=1"
+    compare_endpoint = f"{prefix}/compare/{head}...{current['head_sha']}"
+    history = copy.deepcopy(responses)
+    history.update({current_endpoint: current,
+                    history_endpoint: {"total_count": 3, "workflow_runs": [current, unrelated, run]},
+                    compare_endpoint: {"status": "ahead", "behind_by": 0,
+                                       "base_commit": {"sha": head},
+                                       "merge_base_commit": {"sha": head}}})
+
+    def evaluate_history(data):
+        return observe_history(10, 12, 7, lambda endpoint, raw=False: data[endpoint])
+
+    result = evaluate_history(history)
+    require(result["observation"] == "qualified-history-window"
+            and result["historyComplete"] is True and result["historyInterrupted"] is False
+            and result["qualifiedRunIds"] == [10] and result["selectionAuthorized"] is False)
+
+    def rejected_history(edit, stage):
+        data = copy.deepcopy(history)
+        edit(data)
+        result = evaluate_history(data)
+        require(result["observation"] == "unqualified-history" and result["profile"] == "full"
+                and result["historyComplete"] is False and result["selectionAuthorized"] is False
+                and result["rejectionStage"] == stage)
+
+    rejected_history(lambda data: data[history_endpoint]["workflow_runs"].pop(1), "history-inventory")
+    rejected_history(lambda data: data[history_endpoint]["workflow_runs"][1].update(conclusion="cancelled"),
+                     "intervening-run")
+    rejected_history(lambda data: data[history_endpoint]["workflow_runs"][1].update(run_attempt=2),
+                     "history-inventory")
+    rejected_history(lambda data: data[history_endpoint]["workflow_runs"][1]["pull_requests"].clear(),
+                     "history-inventory")
+    rejected_history(lambda data: data[history_endpoint]["workflow_runs"][1]["pull_requests"][0].update(number=7),
+                     "intervening-full-coverage")
+    rejected_history(lambda data: data[current_endpoint]["pull_requests"][0]["base"].update(sha="8" * 40),
+                     "current-run")
+    rejected_history(lambda data: data[compare_endpoint].update(behind_by=1), "current-ancestry")
+    rejected_history(lambda data: data[current_endpoint].update(run_number=100), "history-window")
+    rejected_history(lambda data: data.pop(history_endpoint), "history-inventory")
+
+    calls = 0
+
+    def unstable(endpoint, raw=False):
+        nonlocal calls
+        data = copy.deepcopy(history[endpoint])
+        if endpoint == history_endpoint:
+            calls += 1
+            if calls == 2:
+                data["workflow_runs"][1]["conclusion"] = "failure"
+        return data
+
+    result = observe_history(10, 12, 7, unstable)
+    require(result["rejectionStage"] == "history-stability" and result["historyComplete"] is False)
+    print("PASS: bounded complete CI history, interrupted/missing runs and stable snapshot fallback.")
+
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["--self-test"]:
         self_test()
     elif len(sys.argv) == 4 and sys.argv[1] == "--observe-run" and all(
             re.fullmatch(r"[1-9][0-9]{0,17}", value) for value in sys.argv[2:]):
         print(json.dumps(observe(int(sys.argv[2]), int(sys.argv[3]), github_read), sort_keys=True))
+    elif len(sys.argv) == 5 and sys.argv[1] == "--observe-history" and all(
+            re.fullmatch(r"[1-9][0-9]{0,17}", value) for value in sys.argv[2:]):
+        print(json.dumps(observe_history(*(int(value) for value in sys.argv[2:]), github_read),
+                         sort_keys=True))
     else:
         sys.exit(2)
