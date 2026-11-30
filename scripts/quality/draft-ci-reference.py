@@ -117,16 +117,20 @@ def reviewed_infrastructure(entries):
 
 def observe(run_id, pr_number, api):
     """Observe one full Linux run through a trusted, read-only API transport."""
+    stage = "input"
     try:
         require(positive_id(run_id) and positive_id(pr_number))
         prefix = f"repos/{REPOSITORY}"
+        stage = "run-api"
         run = api(f"{prefix}/actions/runs/{run_id}")
+        stage = "run-identity"
         require(run["id"] == run_id and run["workflow_id"] == WORKFLOW_ID
                 and run["event"] == "pull_request" and run["run_attempt"] == 1
                 and run["status"] == "completed" and run["conclusion"] == "success"
                 and identity(run["repository"]) and identity(run["head_repository"])
                 and run["path"].split("@", 1)[0] == WORKFLOW_PATH
                 and positive_id(run["run_number"]))
+        stage = "pull-request-identity"
         prs = run["pull_requests"]
         require(len(prs) == 1 and prs[0]["number"] == pr_number)
         pr = prs[0]
@@ -136,14 +140,18 @@ def observe(run_id, pr_number, api):
         head, base = pr["head"]["sha"], pr["base"]["sha"]
         require(sha(head) and sha(base) and run["head_sha"] == head)
 
+        stage = "jobs-api"
         jobs = api(f"{prefix}/actions/runs/{run_id}/attempts/1/jobs?per_page=100")
+        stage = "jobs-inventory"
         require(jobs["total_count"] == len(jobs["jobs"]) < 100)
         linux = [job for job in jobs["jobs"] if job["name"] in ("Draft Linux build", "build")]
         require(len(linux) == 1)
         job = linux[0]
+        stage = "job-identity"
         require(positive_id(job["id"]) and job["run_id"] == run_id
                 and job["run_attempt"] == 1 and job["status"] == "completed"
                 and job["conclusion"] == "success")
+        stage = "step-coverage"
         steps = job["steps"]
         names = [step["name"] for step in steps]
         require(len(names) == len(set(names)))
@@ -158,13 +166,19 @@ def observe(run_id, pr_number, api):
                     for step in steps))
         require(all(step["conclusion"] == "success" for step in steps
                     if step["name"] not in OPTIONAL_STEPS))
+        stage = "checkout-log"
         checkout = next(step for step in steps if step["name"] == "Checkout source")
         merge = checkout_sha(api(f"{prefix}/actions/jobs/{job['id']}/logs", raw=True), checkout, pr_number)
+        stage = "merge-api"
         commit = api(f"{prefix}/git/commits/{merge}")
+        stage = "merge-identity"
         require(commit["sha"] == merge and [parent["sha"] for parent in commit["parents"]] == [base, head])
         tree = commit["tree"]["sha"]
+        stage = "base-api"
         base_commit = api(f"{prefix}/git/commits/{base}")
+        stage = "tree-identity"
         require(base_commit["sha"] == base and sha(tree) and sha(base_commit["tree"]["sha"]))
+        stage = "infrastructure-identity"
         require(reviewed_infrastructure(api(f"{prefix}/git/trees/{tree}"))
                 == reviewed_infrastructure(api(f"{prefix}/git/trees/{base_commit['tree']['sha']}")))
         return {"mode": "shadow", "observation": "full-linux-run",
@@ -174,9 +188,15 @@ def observe(run_id, pr_number, api):
                 "historyComplete": False, "historyInterrupted": None,
                 "selectionAuthorized": False}
     except (KeyError, TypeError, AttributeError, IndexError, OSError, ValueError,
-            OverflowError, subprocess.SubprocessError):
+            OverflowError, subprocess.SubprocessError) as error:
+        # Only fixed stage names and error categories; never expose raw API
+        # responses, exception messages, logs, credentials or command output.
+        kind = ("transport" if isinstance(error, (OSError, subprocess.SubprocessError))
+                else "missing-field" if isinstance(error, KeyError)
+                else "invalid-evidence")
         return {"mode": "shadow", "observation": "unqualified", "profile": "full",
-                "historyComplete": False, "selectionAuthorized": False}
+                "historyComplete": False, "selectionAuthorized": False,
+                "rejectionStage": stage, "rejectionKind": kind}
 
 
 def github_read(endpoint, raw=False):
@@ -227,10 +247,19 @@ def self_test():
     require(result["observation"] == "full-linux-run" and result["merge"] == merge
             and result["historyComplete"] is False and result["selectionAuthorized"] is False)
 
-    def rejected(edit):
+    def rejected(edit, stage=None, kind=None):
         data = copy.deepcopy(responses)
         edit(data)
-        require(evaluate(data)["observation"] == "unqualified")
+        result = evaluate(data)
+        require(result["observation"] == "unqualified"
+                and result["profile"] == "full"
+                and result["historyComplete"] is False
+                and result["selectionAuthorized"] is False
+                and result["rejectionStage"] and result["rejectionKind"])
+        if stage is not None:
+            require(result["rejectionStage"] == stage)
+        if kind is not None:
+            require(result["rejectionKind"] == kind)
 
     r = f"{prefix}/actions/runs/10"
     j = f"{prefix}/actions/runs/10/attempts/1/jobs?per_page=100"
@@ -239,15 +268,24 @@ def self_test():
                        ("workflow_id", 1), ("event", "workflow_dispatch"),
                        ("head_sha", "f" * 40), ("pull_requests", [])):
         rejected(lambda data: data[r].update({key: value}))
-    rejected(lambda data: data[j].update(total_count=2))
-    rejected(lambda data: data[j]["jobs"][0]["steps"][-1].update(conclusion="skipped"))
+    rejected(lambda data: data[j].update(total_count=2), "jobs-inventory", "invalid-evidence")
+    rejected(lambda data: data[j]["jobs"][0]["steps"][-1].update(conclusion="skipped"), "step-coverage")
     rejected(lambda data: data[j]["jobs"][0]["steps"].pop())
     rejected(lambda data: data.update({l: log + "\n" + log}))
     rejected(lambda data: data.update({l: log.replace("10:00:00", "10:01:00")}))
     rejected(lambda data: data[f"{prefix}/git/commits/{merge}"].update(parents=[{"sha": head}, {"sha": base}]))
-    rejected(lambda data: data[f"{prefix}/git/trees/{base_tree}"]["tree"][0].update(sha="1" * 40))
+    rejected(lambda data: data[f"{prefix}/git/trees/{base_tree}"]["tree"][0].update(sha="1" * 40),
+             "infrastructure-identity", "invalid-evidence")
     rejected(lambda data: data[f"{prefix}/git/trees/{tree}"].update(truncated=True))
-    rejected(lambda data: data.pop(l))
+    rejected(lambda data: data.pop(l), "checkout-log", "missing-field")
+
+    def unavailable(endpoint, raw=False):
+        raise subprocess.CalledProcessError(1, ["gh"], output=b"fixture-secret")
+
+    result = observe(10, 7, unavailable)
+    require(result["rejectionStage"] == "run-api" and result["rejectionKind"] == "transport"
+            and result["selectionAuthorized"] is False and "fixture-secret" not in json.dumps(result))
+    print("PASS: fixed rejection stages and redacted transport diagnostics.")
     print("PASS: CI run, complete Linux steps, checkout merge identity and fail-closed evidence.")
 
 
