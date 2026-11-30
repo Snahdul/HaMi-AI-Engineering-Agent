@@ -114,6 +114,15 @@ internal static class DevelopmentSandboxRunner
         RunReservedCoreAsync(repo, source, resultsDirectory, owner, acknowledged, reservation,
             SbxWithCancellationAsync, phaseObserver, cancellationToken, pairHistory: history, pairObservation: observed);
 
+    // Real correction host may call this only after separate reviewed
+    // order/host authority and a fresh journal ACK. Never on replay.
+    internal static Task<ReservedGuestResult> RunImportedReservedAsync(string repo, string source, string resultsDirectory,
+        DevelopmentJobStateStore.Lease owner, ImportedGuestVerificationContext imported,
+        DevelopmentOrderOperationLedger acknowledged, OrderOperationReservation reservation,
+        Action<string, string, long, int> phaseObserver, CancellationToken cancellationToken = default) =>
+        RunReservedCoreAsync(repo, source, resultsDirectory, owner, acknowledged, reservation,
+            SbxWithCancellationAsync, phaseObserver, cancellationToken, imported: imported);
+
     // Offline probe supplies the transport, not a result or report path.
     // The production entry above fixes the executable and command surface.
     internal static async Task<ReservedGuestResult> RunReservedCoreAsync(string repo, string source, string resultsDirectory,
@@ -124,8 +133,13 @@ internal static class DevelopmentSandboxRunner
         DevelopmentOrderOperationLedger? completedCalculatorModel = null,
         DevelopmentOrderOperationLedger? completedFormatterModel = null,
         DevelopmentOrderOperationLedger? acceptedCalculatorLedger = null, OrderFormatterInputs? formatterInputs = null,
-        OrderPairHistory? pairHistory = null, OrderPairObservation? pairObservation = null)
+        OrderPairHistory? pairHistory = null, OrderPairObservation? pairObservation = null,
+        ImportedGuestVerificationContext? imported = null)
     {
+        OrderCheck.Require((acknowledged.ImportedS01 is null) == (imported is null)
+            && (imported is null || completedCalculatorModel is null && completedFormatterModel is null
+                && acceptedCalculatorLedger is null && formatterInputs is null && pairHistory is null && pairObservation is null),
+            "ORDER_IMPORTED_GUEST_CONTEXT");
         OrderCheck.Require((pairHistory is null) == (pairObservation is null)
             && (pairHistory is null || completedCalculatorModel is null && completedFormatterModel is null
                 && acceptedCalculatorLedger is null && formatterInputs is null)
@@ -136,6 +150,19 @@ internal static class DevelopmentSandboxRunner
             "ORDER_VERIFIER_CONTEXT");
         using var deadline = DevelopmentOrderDispatchDeadline.Start(acknowledged, reservation, cancellationToken);
         string? verifier = null;
+        if (imported is not null)
+        {
+            var importedClaim = owner.CurrentOrder ?? throw new InvalidOperationException("Order claim missing.");
+            var before = imported.Before;
+            var files = imported.Prepare(owner, reservation.Step);
+            var limits = before.CurrentLimits ?? throw new InvalidOperationException("Order budget missing.");
+            OrderCheck.Require(acknowledged == before.ReserveWithRequiredWork(importedClaim.JobId, limits, reservation,
+                ImportedPairVerification.RequiredAfter(reservation.Step, reservation.Kind)), "ORDER_IMPORTED_GUEST_ACK");
+            ImportedPairVerification.RequireSnapshot(owner, before, files, reservation.Step, reservation);
+            OrderCheck.Require(DevelopmentOrderSnapshot.CaptureBytes(source, "Demo.csproj").AsSpan()
+                .SequenceEqual(DevelopmentOrderSnapshot.CaptureBytes(files, "Demo.csproj")), "ORDER_IMPORTED_GUEST_STAGE");
+            verifier = reservation.Step == "S02" ? DevelopmentOrderFormatterVerifier.Id : DevelopmentOrderIntegrationVerifier.Id;
+        }
         if (completedCalculatorModel is not null)
         {
             var modelClaim = owner.CurrentOrder ?? throw new InvalidOperationException("Order claim missing.");

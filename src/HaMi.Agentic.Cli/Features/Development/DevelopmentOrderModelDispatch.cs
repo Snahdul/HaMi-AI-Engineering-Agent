@@ -77,6 +77,19 @@ internal static class DevelopmentOrderModelDispatch
             accepted, inputHash, cancellationToken);
     }
 
+    internal static async Task<OrderModelDispatchResult> RunImportedS02Async(
+        DevelopmentJobStateStore.Lease owner, DevelopmentOrderOperationLedger acknowledged,
+        OrderOperationReservation reservation, DevelopmentOrderApproval approval,
+        OrderAssignment assignment, IReadOnlyList<OrderAgentProfile> catalog, OrderImportedModelContext imported,
+        byte[] formatterBaseline, string apiKey, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        using var client = DevelopmentAiGenerator.CreateReservedClient(apiKey);
+        var generator = new DevelopmentAiGenerator(client, assignment.Agent.Model);
+        return await RunImportedS02CoreAsync(owner, acknowledged, reservation, approval, assignment, catalog,
+            imported, formatterBaseline, generator.GenerateS02Async, cancellationToken);
+    }
+
     internal static Task<OrderModelDispatchResult> RunImportedS02CoreAsync(
         DevelopmentJobStateStore.Lease owner, DevelopmentOrderOperationLedger acknowledged,
         OrderOperationReservation reservation, DevelopmentOrderApproval approval,

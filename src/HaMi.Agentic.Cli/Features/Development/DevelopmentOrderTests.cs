@@ -109,13 +109,7 @@ internal static class DevelopmentOrderTests
         return correction;
     }
 
-    internal static DevelopmentOrderBudgetPolicy CorrectionPolicy()
-    {
-        var correctionPolicy = DevelopmentOrderBudgetPolicy.Parse(Encoding.UTF8.GetBytes("""
-            {"version":2,"defaults":{"modelCalls":1,"sandboxRuns":2,"elapsedSeconds":1200,"s01ModelCalls":0,"s01SandboxRuns":0,"s02ModelCalls":1,"s02SandboxRuns":1,"finalSandboxRuns":1},"maximums":{"modelCalls":1,"sandboxRuns":2,"elapsedSeconds":1200,"s01ModelCalls":0,"s01SandboxRuns":0,"s02ModelCalls":1,"s02SandboxRuns":1,"finalSandboxRuns":1},"finalVerificationSeconds":420,"safetyReserveSeconds":150}
-            """));
-        return correctionPolicy;
-    }
+    internal static DevelopmentOrderBudgetPolicy CorrectionPolicy() => FailedPairImport.ReviewedPolicy();
 
     private static void ExpectRejected(Action action)
     {

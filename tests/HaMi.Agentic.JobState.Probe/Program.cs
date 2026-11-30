@@ -17,6 +17,10 @@ internal static class Program
         if (args.Length == 3 && args[0] == "pair-acceptance-74-handover")
             return await PairAcceptanceEntry.InspectHandoverAsync(args[1], args[2]);
 
+        if (args.Length == 6 && args[0] == "pair-correction-start"
+            || args.Length == 7 && args[0] == "pair-correction-resume")
+            return await PersistenceBridgeProbe.RunImportedAcceptanceAsync(args);
+
         if (args.Length == 4 && args[0] == "pair-acceptance-74-import-self-test")
             return await PairAcceptanceEntry.TestImportStorageAsync(args[1], args[2], args[3]);
 

@@ -28,7 +28,7 @@ jobs:
     name: ${{ github.event_name == 'pull_request' && github.event.action != 'labeled' && github.event.pull_request.draft == false && 'build' || (github.event_name == 'workflow_dispatch' && 'Manual Linux build' || 'Draft Linux build') }}
     if: ${{ (github.event_name == 'pull_request' && ((github.event.action != 'labeled' && (github.event.pull_request.draft == false || contains(github.event.pull_request.labels.*.name, 'ci:full') || !contains(github.event.pull_request.labels.*.name, 'ci:windows'))) || (github.event.action == 'labeled' && github.event.pull_request.draft == true && github.event.label.name == 'ci:full'))) || (github.event_name == 'workflow_dispatch' && (inputs.platform == 'linux' || inputs.platform == 'both')) }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - name: Checkout source
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -240,7 +240,7 @@ jobs:
     if: ${{ (github.event_name == 'pull_request' && ((github.event.action != 'labeled' && (github.event.pull_request.draft == false || contains(github.event.pull_request.labels.*.name, 'ci:full') || contains(github.event.pull_request.labels.*.name, 'ci:windows'))) || (github.event.action == 'labeled' && github.event.pull_request.draft == true && (github.event.label.name == 'ci:windows' || github.event.label.name == 'ci:full')))) || (github.event_name == 'workflow_dispatch' && (inputs.platform == 'windows' || inputs.platform == 'both')) }}
     runs-on: windows-latest
     # Leave headroom for the complete offline recovery suite and runner cleanup.
-    timeout-minutes: 25
+    timeout-minutes: 45
     steps:
       - name: Checkout source
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2

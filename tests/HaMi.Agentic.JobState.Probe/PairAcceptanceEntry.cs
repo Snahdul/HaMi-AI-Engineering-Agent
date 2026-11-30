@@ -137,7 +137,7 @@ internal static class PairAcceptanceEntry
                 {
                     evidencePath = host.Database + FailedPairImport.Suffix;
                     (evidenceHash, journaled) = await PersistenceBridgeProbe.RecordImportFixtureAsync(
-                        host, owner, root, source, approval, baseline);
+                        host, owner, root, source, approval, baseline, baselineRepository);
                     Reject(() => owner.StoreImportedCalculator(source));
                     await host.StopAsync();
                 }
@@ -159,13 +159,13 @@ internal static class PairAcceptanceEntry
                     rereadSource with { CalculatorSource = new byte[390] }));
                 using var host = await OrderJournalHost.OpenAsync(owner, first: false);
                 await PersistenceBridgeProbe.ReplayImportFixtureAsync(host, owner, root, rereadSource,
-                    journaled, evidencePath);
+                    journaled, evidencePath, baseline);
                 await host.StopAsync();
                 Reject(() => owner.RequireImportedCalculator(evidenceHash, rereadSource));
             }
 
             Console.WriteLine("PASS: real historical S01 persisted in isolated synthetic successor; reopened lease readback, duplicate and tamper rejection; no external dispatch.");
-            Console.WriteLine("PASS: imported S01 and offline S02 model journal ACK/replay; one model, zero guests, 90 s charged, 420 s FINAL reserve; tampered evidence rejected.");
+            Console.WriteLine("PASS: imported S01, offline S02 model and two controlled guest receipts; terminal Akka replay, sequence 3, 930 s charged, no external dispatch; tampered evidence rejected.");
         }
         finally
         {

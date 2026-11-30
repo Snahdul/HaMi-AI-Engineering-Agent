@@ -5,13 +5,13 @@ using HaMi.Agentic.Cli.Features.Development;
 internal static partial class PersistenceBridgeProbe
 {
     private static IActorRef ImportFixtureActor(OrderJournalHost host, DevelopmentJobStateStore.Lease owner,
-        string root, FailedPairHandover source)
+        string root, FailedPairHandover source, OrderGitBaseline baseline)
     {
         var claim = owner.CurrentOrder ?? throw new InvalidOperationException("Order claim missing.");
         var archive = owner.RequireArchivedOrder();
         var policy = DevelopmentOrderBudgetPolicy.Parse(System.Text.Encoding.UTF8.GetBytes(archive.BudgetPolicy));
         return host.System.ActorOf(Props.Create(() => new BridgeActor(claim, archive, archive.EffectiveLimits,
-            policy, owner, false, false, false, root, null, null, CancellationToken.None, source)), "bridge");
+            policy, owner, false, false, false, root, null, null, CancellationToken.None, source, baseline)), "bridge");
     }
 
     private static async Task<BridgeState> AskImportAsync(OrderJournalHost host, IActorRef actor, object command)
@@ -51,10 +51,10 @@ internal static partial class PersistenceBridgeProbe
 
     internal static async Task<(string EvidenceHash, DevelopmentOrderOperationLedger Ledger)> RecordImportFixtureAsync(
         OrderJournalHost host, DevelopmentJobStateStore.Lease owner, string root, FailedPairHandover source,
-        DevelopmentOrderApproval approval, OrderGitBaseline baseline)
+        DevelopmentOrderApproval approval, OrderGitBaseline baseline, string baselineRepository)
     {
         var claim = owner.CurrentOrder ?? throw new InvalidOperationException("Order claim missing.");
-        var actor = ImportFixtureActor(host, owner, root, source);
+        var actor = ImportFixtureActor(host, owner, root, source, baseline);
         var empty = await AskImportAsync(host, actor, new ReadState());
         host.Guard.RequireObserved();
         OrderCheck.Require(empty.Stage == 0 && empty.Ledger == new DevelopmentOrderOperationLedger(),
@@ -90,20 +90,23 @@ internal static partial class PersistenceBridgeProbe
         OrderCheck.Require(await AskImportAsync(host, actor, new ReadState()) == accepted,
             "ORDER_IMPORTED_S01_DUPLICATE_STATE");
         var model = await RecordImportedModelAsync(host, actor, owner, accepted.Ledger, source, approval, baseline);
-        return (hash, model);
+        var terminal = await RecordImportedGuestsAsync(host, actor, owner, accepted.Ledger, model, source, baseline,
+            root, baselineRepository);
+        return (hash, terminal);
     }
 
     internal static async Task ReplayImportFixtureAsync(OrderJournalHost host, DevelopmentJobStateStore.Lease owner,
-        string root, FailedPairHandover source, DevelopmentOrderOperationLedger expected, string evidencePath)
+        string root, FailedPairHandover source, DevelopmentOrderOperationLedger expected, string evidencePath,
+        OrderGitBaseline baseline)
     {
         var claim = owner.CurrentOrder ?? throw new InvalidOperationException("Order claim missing.");
-        var actor = ImportFixtureActor(host, owner, root, source);
+        var actor = ImportFixtureActor(host, owner, root, source, baseline);
         var recovered = await AskImportAsync(host, actor, new ReadState());
         host.Guard.RequireObserved();
-        OrderCheck.Require(recovered.Stage == 10 && recovered.Ledger == expected, "ORDER_IMPORTED_S02_REPLAY");
-        OrderCheck.Require(DevelopmentOrderWorkflow.Select(claim, recovered.Ledger) == OrderWorkflowAction.VerifyFormatter
-            && recovered.Ledger.Sequence == 1 && recovered.Ledger.Models == 1 && recovered.Ledger.Guests == 0
-            && recovered.Ledger.ReservedSeconds == 90 && recovered.Ledger.FinalReserveSeconds == 420
+        OrderCheck.Require(recovered.Stage == 16 && recovered.Ledger == expected, "ORDER_IMPORTED_FINAL_REPLAY");
+        OrderCheck.Require(DevelopmentOrderWorkflow.Select(claim, recovered.Ledger) == OrderWorkflowAction.InspectCompletedOrder
+            && recovered.Ledger.Sequence == 3 && recovered.Ledger.Models == 1 && recovered.Ledger.Guests == 2
+            && recovered.Ledger.ReservedSeconds == 930 && recovered.Ledger.FinalReserveSeconds == 420
             && recovered.Ledger.S01Models == 0 && recovered.Ledger.S01Guests == 0,
             "ORDER_IMPORTED_S02_REPLAY_COUNTS");
         var imported = recovered.Ledger.ImportedS01 ?? throw new InvalidOperationException("Import missing.");
@@ -185,9 +188,150 @@ internal static partial class PersistenceBridgeProbe
         RejectImport(() => DevelopmentOrderFormatterVerifier.RequireImportedPairScope(owner, context, candidate, baseline, changed));
         var guest = completed.Ledger.Propose(claim.JobId, "S02", "guest", 420, DateTime.UtcNow.Ticks, null,
             DevelopmentJobState.Hash(DevelopmentOrderSnapshot.CaptureBytes(files, "Demo.csproj")));
-        RejectImport(() => completed.Ledger.Reserve(claim.JobId, limits, guest));
-        Console.WriteLine("PASS: imported S01 exact prompt bytes, one offline S02 model, protected dispatch/candidate/completion, unchanged formatter harness; guest still blocked.");
+        RejectImport(() => completed.Ledger.Reserve(claim.JobId, limits, guest with { Step = "FINAL" }));
+        Console.WriteLine("PASS: imported S01 exact prompt bytes, one offline S02 model, protected dispatch/candidate/completion, unchanged formatter harness.");
         return completed.Ledger;
+    }
+
+    private static async Task<DevelopmentOrderOperationLedger> RecordImportedGuestsAsync(OrderJournalHost host,
+        IActorRef actor, DevelopmentJobStateStore.Lease owner, DevelopmentOrderOperationLedger origin,
+        DevelopmentOrderOperationLedger model, FailedPairHandover source, OrderGitBaseline baseline,
+        string root, string baselineRepository)
+    {
+        var claim = owner.CurrentOrder ?? throw new InvalidOperationException("Order claim missing.");
+        var context = new OrderImportedModelContext(origin.ImportedS01 ?? throw new InvalidOperationException("Import missing."), source);
+        var formatterFiles = DevelopmentOrderFormatterVerifier.PrepareImported(owner, origin, model, context, baseline);
+        var formatterContext = new ImportedGuestVerificationContext(origin, model, context, baseline);
+        var formatter = await RunFixtureGuestAsync(formatterContext, formatterFiles, "S02",
+            DevelopmentOrderFormatterVerifier.ExpectedStdout);
+        await RejectImportAsync(() => AskImportAsync(host, actor, new AcceptOrder()));
+        var accepted = await AskImportAsync(host, actor, new AcceptFormatter());
+        OrderCheck.Require(accepted.Stage == 13 && accepted.Ledger.AcceptedImportedPair is not null
+            && accepted.Ledger.AcceptedS01 is null && accepted.Ledger.AcceptedS02 is null
+            && DevelopmentOrderWorkflow.Select(claim, accepted.Ledger) == OrderWorkflowAction.VerifyIntegration,
+            "ORDER_IMPORTED_PAIR_ACK");
+        await RejectImportAsync(() => AskImportAsync(host, actor, new AcceptFormatter()));
+        var formatterGuest = formatter.LatestGuestOutcome ?? throw new InvalidOperationException("Guest missing.");
+        var observed = ObserveFixtureGuest(claim, formatterGuest.Reservation,
+            owner.RequireOrderGuestReport(formatterGuest, formatterGuest.Reservation));
+        var finalFiles = ImportedPairVerification.PrepareFinal(owner, origin, model, formatter, accepted.Ledger,
+            context, baseline, observed);
+        OrderCheck.Require(finalFiles.Count == 4 && finalFiles["Program.cs"].AsSpan().SequenceEqual(DevelopmentOrderIntegrationVerifier.ReadProgram())
+            && finalFiles["PairCalculator.cs"].AsSpan().SequenceEqual(source.CalculatorSource.Span)
+            && finalFiles["PairFormatter.cs"].AsSpan().SequenceEqual(formatterFiles["PairFormatter.cs"]),
+            "ORDER_IMPORTED_FINAL_HARNESS");
+        RejectImport(() => ImportedPairVerification.PrepareFinal(owner, origin, model, formatter, accepted.Ledger,
+            context, baseline, null));
+        var finalContext = new ImportedGuestVerificationContext(origin, model, context, baseline, formatter,
+            accepted.Ledger, observed);
+        var completed = await RunFixtureGuestAsync(finalContext, finalFiles, "FINAL", DevelopmentOrderIntegrationVerifier.ExpectedStdout);
+        var terminal = await AskImportAsync(host, actor, new AcceptOrder());
+        OrderCheck.Require(terminal.Stage == 16 && terminal.Ledger.AcceptedOrder is { } final
+            && terminal.Ledger == completed.AcceptOrder(claim, final)
+            && DevelopmentOrderWorkflow.Select(claim, terminal.Ledger) == OrderWorkflowAction.InspectCompletedOrder,
+            "ORDER_IMPORTED_FINAL_ACK");
+        await RejectImportAsync(() => AskImportAsync(host, actor, new AcceptOrder()));
+        Console.WriteLine("PASS: imported S02 and FINAL reserved runner with controlled transport, trusted snapshots, separate pair/terminal ACK, no external guest effects.");
+        return terminal.Ledger;
+
+        async Task<DevelopmentOrderOperationLedger> RunFixtureGuestAsync(ImportedGuestVerificationContext guestContext,
+            IReadOnlyDictionary<string, byte[]> files, string step, string expectedStdout)
+        {
+            var before = guestContext.Before;
+            var request = ImportedPairVerification.ProposeGuest(claim, before, files, step, DateTime.UtcNow.Ticks);
+            var expected = DevelopmentOrderAdmission.Decide(claim, before, request,
+                ImportedPairVerification.RequiredAfter(step, "guest"));
+            await RejectImportAsync(() => AskImportAsync(host, actor, new AdmitPair(request)));
+            owner.StoreOrderSnapshotManifest(request, DevelopmentOrderSnapshot.CaptureBytes(files, "Demo.csproj"));
+            var pending = await AskImportAsync(host, actor, new AdmitPair(request));
+            DevelopmentOrderAdmission.RequireAcknowledged(claim, expected, pending.Ledger);
+            OrderCheck.Require(pending.Ledger.Pending == request, "ORDER_IMPORTED_GUEST_ACK");
+            await RejectImportAsync(() => AskImportAsync(host, actor, step == "S02" ? (object)new AcceptFormatter() : new AcceptOrder()));
+            string stage = Path.Combine(root, "imported-" + step + "-stage");
+            string results = Path.Combine(root, "imported-" + step + "-results");
+            Directory.CreateDirectory(stage);
+            Directory.CreateDirectory(results);
+            foreach (var file in files)
+                File.WriteAllBytes(Path.Combine(stage, file.Key), file.Value);
+            string id = DevelopmentOrderGuestReconciliation.RunId(request);
+            string name = "hami-code-" + id[..12];
+            string absent = "error: sandbox '" + name + "' not found";
+            string healthy = string.Join('\n', new[]
+            {
+                "Name: " + name, "Agent: shell", "Workspace: -", "Clone source: -",
+                "Configured host mounts: none", "Secrets: none", "MCP mode: static",
+                "MCP servers: none", "Ports: none published", "Network policy: global (local policy)",
+                "Auth mode: not configured", "State: running"
+            });
+            string guestOutput = string.Join('\0', DevelopmentOrderSnapshot.RequireGuestRecords(stage, "Demo.csproj", request.SnapshotHash))
+                + "\0" + DevelopmentOrderSnapshot.GuestEndMarker + "\0";
+            bool created = false, removed = false;
+            int calls = 0, executions = 0;
+            Task<DevelopmentSandboxRunner.SandboxProcess> Transport(TimeSpan limit, CancellationToken token,
+                string[] args, DevelopmentOrderSafetyWindow? safety)
+            {
+                token.ThrowIfCancellationRequested();
+                OrderCheck.Require(safety is not null && limit > TimeSpan.Zero, "ORDER_IMPORTED_FIXTURE_SAFETY");
+                calls++;
+                DevelopmentSandboxRunner.SandboxProcess response = new(0, "", "");
+                switch (args[0])
+                {
+                    case "inspect":
+                        if (args.Contains("--json", StringComparer.Ordinal))
+                            response = new(0, System.Text.Json.JsonSerializer.Serialize(new { name, id = "imported-" + step }), "");
+                        else
+                            response = !created || removed ? new(1, "", absent) : new(0, healthy, "");
+                        break;
+                    case "create": created = true; break;
+                    case "rm": removed = true; break;
+                    case "policy": response = new(1, "Denied: " + args[^1] + " default deny", ""); break;
+                    case "exec":
+                        if (args.Any(a => a.Contains("CREDENTIAL_ENV=clean", StringComparison.Ordinal)))
+                            response = new(0, "CREDENTIAL_ENV=clean", "");
+                        else if (args.Contains("--version", StringComparer.Ordinal))
+                            response = new(0, "11.0.100", "");
+                        else if (args.Contains("hami-snapshot", StringComparer.Ordinal))
+                            response = new(0, guestOutput, "");
+                        else if (args.Contains("run", StringComparer.Ordinal))
+                        {
+                            executions++;
+                            response = new(0, expectedStdout + "\n", "");
+                        }
+                        break;
+                }
+                return Task.FromResult(response);
+            }
+
+            Task<ReservedGuestResult> Run() => DevelopmentSandboxRunner.RunReservedCoreAsync(
+                baselineRepository, stage, results, owner, pending.Ledger, request, Transport,
+                imported: guestContext);
+            string program = Path.Combine(stage, "Program.cs");
+            byte[] original = File.ReadAllBytes(program);
+            File.WriteAllBytes(program, [.. original, 0x20]);
+            try
+            {
+                bool rejected = false;
+                try { _ = await Run(); }
+                catch (InvalidOperationException) { rejected = true; }
+                OrderCheck.Require(rejected && calls == 0, "ORDER_IMPORTED_FIXTURE_MUTATION");
+            }
+            finally
+            {
+                File.WriteAllBytes(program, original);
+            }
+
+            var result = await Run();
+            var outcome = ReservedGuestResults.RequireSuccess(result);
+            OrderCheck.Require(created && removed && executions == 1, "ORDER_IMPORTED_FIXTURE_TRANSPORT");
+            RejectImport(() => owner.ConsumeOrderGuestDispatch(pending.Ledger, request));
+            await RejectImportAsync(() => AskImportAsync(host, actor, step == "S02"
+                ? (object)new RecordFormatterGuest(outcome with { ReportHash = new string('0', 64) })
+                : new RecordIntegrationGuest(outcome with { ReportHash = new string('0', 64) })));
+            var done = await AskImportAsync(host, actor, step == "S02"
+                ? (object)new RecordFormatterGuest(outcome) : new RecordIntegrationGuest(outcome));
+            OrderCheck.Require(done.Ledger == pending.Ledger.CompleteGuest(outcome), "ORDER_IMPORTED_GUEST_COMPLETION_ACK");
+            return done.Ledger;
+        }
     }
 
     private static void RequireImportedState(DevelopmentOrderClaim claim, DevelopmentOrderOperationLedger ledger)

@@ -33,55 +33,8 @@ internal static class DevelopmentOrderWorkflow
             && ledger.S01Models >= 0 && ledger.S01Guests >= 0 && ledger.S02Models >= 0
             && ledger.S02Guests >= 0 && ledger.FinalGuests is >= 0 and <= 1
             && ledger.Sequence == ledger.Models + ledger.Guests, "ORDER_WORKFLOW_BINDING");
-        // The correction slice admits only S02 model work so far. The
-        // historical acceptance remains a distinct predecessor type.
         if (ledger.CurrentLimits is { } limits && FailedPairImport.IsCorrectionBudget(limits))
-        {
-            var initial = new DevelopmentOrderOperationLedger(StartedUtcTicks: ledger.StartedUtcTicks,
-                LastUtcTicks: ledger.StartedUtcTicks, CurrentLimits: limits, ArchiveHash: claim.ArchiveHash,
-                PolicyHash: claim.Binding.PolicyHash, FinalReserveSeconds: 420);
-            if (ledger.ImportedS01 is { } imported)
-            {
-                var origin = initial.ImportS01(claim, imported);
-                if (ledger == origin)
-                    return OrderWorkflowAction.GenerateFormatter;
-                if (ledger.BudgetStop is { } hard)
-                {
-                    OrderCheck.Require(ledger == origin.StopForBudget(claim.JobId, limits, hard),
-                        "ORDER_IMPORTED_S02_STOP");
-                    return OrderWorkflowAction.AwaitBudgetExtension;
-                }
-                if (ledger.SoftStop is { } soft)
-                {
-                    var expected = origin.StopSoft(claim.JobId, limits, soft);
-                    OrderCheck.Require((ledger with { SoftStop = null }) == (expected with { SoftStop = null }),
-                        "ORDER_IMPORTED_S02_STOP");
-                    return OrderWorkflowAction.AwaitBudgetExtension;
-                }
-                var reservation = ledger.Pending ?? ledger.LatestModelReservation
-                    ?? throw new InvalidOperationException("ORDER_IMPORTED_S02_RESERVATION");
-                var reserved = origin.ReserveWithRequiredWork(claim.JobId, limits, reservation,
-                    [new("S02", "guest", 420), new("FINAL", "guest", 420)]);
-                var importedCandidate = ledger.LatestCandidate;
-                var folded = importedCandidate is null ? reserved : reserved.Checkpoint(claim, importedCandidate);
-                if (ledger.Pending is not null)
-                {
-                    OrderCheck.Require(ledger == folded, "ORDER_IMPORTED_S02_PENDING");
-                    return OrderWorkflowAction.ReconcilePending;
-                }
-                var importedCompletion = ledger.LatestModelCompletion
-                    ?? throw new InvalidOperationException("ORDER_IMPORTED_S02_COMPLETION");
-                OrderCheck.Require(ledger == folded.Complete(importedCompletion), "ORDER_IMPORTED_S02_HISTORY");
-                return (importedCompletion.Outcome, importedCandidate) switch
-                {
-                    ("succeeded", { Quality: "Generated" }) => OrderWorkflowAction.VerifyFormatter,
-                    ("failed", null) => OrderWorkflowAction.ReviewRejectedModel,
-                    _ => throw new InvalidOperationException("ORDER_IMPORTED_S02_OUTCOME")
-                };
-            }
-            OrderCheck.Require(ledger == initial, "ORDER_IMPORTED_S01_WORKFLOW");
-            return OrderWorkflowAction.ImportCalculator;
-        }
+            return ImportedPairVerification.Select(claim, ledger, limits);
         OrderCheck.Require(ledger.CurrentLimits is { S01Models: > 0, S01Guests: > 0 } && ledger.ImportedS01 is null,
             "ORDER_IMPORTED_PREDECESSOR_NOT_ENABLED");
         string id = claim.JobId + ":" + ledger.Sequence.ToString(CultureInfo.InvariantCulture);

@@ -11,6 +11,9 @@ internal sealed record FailedPairImport(int Version, string SuccessorJob, string
     internal const string Suffix = ".imported-s01";
     internal const int MaxBytes = 8192;
     internal const int MinimumSeconds = 930;
+    internal const int CorrectionIssue = 75;
+    internal const long CorrectionIssueId = 6694667170L;
+    internal const string CorrectionPlanHash = "DD96C235006D6BF21157AB718803C0FE18AC5DD321FF1460C4387120B5C5F89A";
     internal const string BaselineCommit = "44eb7f51a94eb69587426515333346d34b21997e";
 
     internal static bool IsCorrectionBudget(OrderOperationLimits limits) =>
@@ -19,6 +22,14 @@ internal sealed record FailedPairImport(int Version, string SuccessorJob, string
             Models: 1, Guests: 2, S01Models: 0, S01Guests: 0,
             S02Models: 1, S02Guests: 1, FinalGuests: 1, Seconds: >= MinimumSeconds and <= 1800
         };
+
+    internal static DevelopmentOrderBudgetPolicy ReviewedPolicy()
+    {
+        var correctionPolicy = DevelopmentOrderBudgetPolicy.Parse(Encoding.UTF8.GetBytes("""
+            {"version":2,"defaults":{"modelCalls":1,"sandboxRuns":2,"elapsedSeconds":1200,"s01ModelCalls":0,"s01SandboxRuns":0,"s02ModelCalls":1,"s02SandboxRuns":1,"finalSandboxRuns":1},"maximums":{"modelCalls":1,"sandboxRuns":2,"elapsedSeconds":1200,"s01ModelCalls":0,"s01SandboxRuns":0,"s02ModelCalls":1,"s02SandboxRuns":1,"finalSandboxRuns":1},"finalVerificationSeconds":420,"safetyReserveSeconds":150}
+            """));
+        return correctionPolicy;
+    }
 
     internal static FailedPairImport Create(DevelopmentOrderClaim claim, DevelopmentOrderArchive archive,
         FailedPairHandover source)

@@ -78,7 +78,8 @@ internal sealed record DevelopmentOrderOperationLedger(
     OrderCandidateCheckpoint? LatestCandidate = null, OrderGuestOutcome? LatestGuestOutcome = null,
     OrderOperationReservation? LatestModelReservation = null, OrderOperationCompletion? LatestModelCompletion = null,
     OrderSoftStop? SoftStop = null, OrderS01Accepted? AcceptedS01 = null, OrderS02Accepted? AcceptedS02 = null,
-    OrderAccepted? AcceptedOrder = null, OrderImportedS01? ImportedS01 = null)
+    OrderAccepted? AcceptedOrder = null, OrderImportedS01? ImportedS01 = null,
+    OrderImportedPairAccepted? AcceptedImportedPair = null)
 {
     internal int Models => S01Models + S02Models;
     internal int Guests => S01Guests + S02Guests + FinalGuests;
@@ -163,10 +164,15 @@ internal sealed record DevelopmentOrderOperationLedger(
         if (FailedPairImport.IsCorrectionBudget(limits))
             OrderCheck.Require(CurrentLimits == limits && ImportedS01 is { } imported
                 && imported.JobId == jobId && imported.ArchiveHash == ArchiveHash
-                && AcceptedS01 is null && Sequence == 0 && S01Models == 0 && S01Guests == 0
-                && S02Models == 0 && S02Guests == 0 && FinalGuests == 0 && ReservedSeconds == 0
-                && reservation is { Step: "S02", Kind: "model", ReservedSeconds: 90 },
-                "ORDER_IMPORTED_S02_MODEL_ONLY");
+                && AcceptedS01 is null && AcceptedS02 is null && S01Models == 0 && S01Guests == 0
+                && ((Sequence == 0 && S02Models == 0 && S02Guests == 0 && FinalGuests == 0 && ReservedSeconds == 0
+                    && reservation is { Step: "S02", Kind: "model", ReservedSeconds: 90 })
+                    || (Sequence == 1 && S02Models == 1 && S02Guests == 0 && FinalGuests == 0 && ReservedSeconds == 90
+                        && LatestModelCompletion is { Outcome: "succeeded" } && LatestCandidate is { Quality: "Generated" }
+                        && AcceptedImportedPair is null && reservation is { Step: "S02", Kind: "guest", ReservedSeconds: 420 })
+                    || (Sequence == 2 && S02Models == 1 && S02Guests == 1 && FinalGuests == 0 && ReservedSeconds == 510
+                        && AcceptedImportedPair is not null && reservation is { Step: "FINAL", Kind: "guest", ReservedSeconds: 420 })),
+                "ORDER_IMPORTED_RESERVATION_STAGE");
         else
             OrderCheck.Require(limits is { S01Models: > 0, S01Guests: > 0 } && ImportedS01 is null,
                 "ORDER_IMPORTED_PREDECESSOR_NOT_ENABLED");
@@ -319,6 +325,7 @@ internal sealed record DevelopmentOrderOperationLedger(
         OrderBudgetExtensionApproved extension)
     {
         OrderCheck.Require(AcceptedOrder is null, "ORDER_ALREADY_ACCEPTED");
+        OrderCheck.Require(ImportedS01 is null, "ORDER_IMPORTED_BUDGET_EXTENSION_FORBIDDEN");
         var requestAtStop = BudgetStop?.Request ?? SoftStop?.Request
             ?? throw new InvalidOperationException("ORDER_BUDGET_NOT_STOPPED");
         var old = CurrentLimits ?? throw new InvalidOperationException("ORDER_BUDGET_REVISION");
@@ -475,6 +482,8 @@ internal sealed record DevelopmentOrderOperationLedger(
     // The host must independently verify the full chain before persistence.
     internal DevelopmentOrderOperationLedger AcceptOrder(DevelopmentOrderClaim claim, OrderAccepted accepted)
     {
+        if (ImportedS01 is not null)
+            return ImportedPairVerification.AcceptTerminal(claim, this, accepted);
         var pair = AcceptedS02 ?? throw new InvalidOperationException("ORDER_FINAL_ACCEPTANCE_REQUIRED");
         var guest = LatestGuestOutcome ?? throw new InvalidOperationException("ORDER_FINAL_GUEST_REQUIRED");
         int formatterSequence = pair.Candidate.ValidateBinding(claim);
