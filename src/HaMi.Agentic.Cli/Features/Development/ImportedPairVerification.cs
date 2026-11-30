@@ -175,6 +175,7 @@ internal static class ImportedPairVerification
             "ORDER_IMPORTED_FINAL_HISTORY");
         var files = DevelopmentOrderFormatterVerifier.PrepareImported(owner, origin, model, context, baseline);
         files.Remove("PairFormatterVerifier.cs");
+        files.Remove("PairFormatterDiagnostic.cs");
         files["Program.cs"] = DevelopmentOrderIntegrationVerifier.ReadProgram();
         return files;
     }

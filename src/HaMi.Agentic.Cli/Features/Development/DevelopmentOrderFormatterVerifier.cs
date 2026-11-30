@@ -256,14 +256,17 @@ internal static class DevelopmentOrderFormatterVerifier
             [DevelopmentAgentContract.PairFirst] = calculator,
             [DevelopmentAgentContract.PairSecond] = formatter
         });
-        return new(StringComparer.Ordinal)
+        var files = new Dictionary<string, byte[]>(StringComparer.Ordinal)
         {
             ["Demo.csproj"] = DevelopmentOrderCalculatorVerifier.ReadProjectAsset(),
-            ["Program.cs"] = ReadAsset("Program"),
+            ["Program.cs"] = ReadAsset(context.UseFormatterDiagnostic ? "DiagnosticProgram" : "Program"),
             ["PairFormatterVerifier.cs"] = ReadAsset("Checks"),
             ["PairCalculator.cs"] = calculator,
             ["PairFormatter.cs"] = formatter
         };
+        if (context.UseFormatterDiagnostic)
+            files.Add("PairFormatterDiagnostic.cs", ReadAsset("DiagnosticChecks"));
+        return files;
     }
 
     internal static void RequireImportedPairScope(DevelopmentJobStateStore.Lease owner, OrderImportedModelContext context,
@@ -294,7 +297,7 @@ internal static class DevelopmentOrderFormatterVerifier
 
     internal static byte[] ReadAsset(string name)
     {
-        if (name is not ("Program" or "Checks"))
+        if (name is not ("Program" or "Checks" or "DiagnosticProgram" or "DiagnosticChecks"))
             throw new InvalidOperationException("ORDER_FORMATTER_VERIFIER_ASSET");
         using Stream stream = typeof(DevelopmentOrderFormatterVerifier).Assembly.GetManifestResourceStream(
             "HaMi.DevelopmentOrder.FormatterVerifier." + name)

@@ -5,13 +5,14 @@ using HaMi.Agentic.Cli.Features.Development;
 internal static partial class PersistenceBridgeProbe
 {
     private static IActorRef ImportFixtureActor(OrderJournalHost host, DevelopmentJobStateStore.Lease owner,
-        string root, FailedPairHandover source, OrderGitBaseline baseline)
+        string root, FailedPairHandover source, OrderGitBaseline baseline, bool formatterDiagnostics)
     {
         var claim = owner.CurrentOrder ?? throw new InvalidOperationException("Order claim missing.");
         var archive = owner.RequireArchivedOrder();
         var policy = DevelopmentOrderBudgetPolicy.Parse(System.Text.Encoding.UTF8.GetBytes(archive.BudgetPolicy));
         return host.System.ActorOf(Props.Create(() => new BridgeActor(claim, archive, archive.EffectiveLimits,
-            policy, owner, false, false, false, root, null, null, CancellationToken.None, source, baseline)), "bridge");
+            policy, owner, false, false, false, root, null, null, CancellationToken.None, source, baseline,
+            false, false, formatterDiagnostics)), "bridge");
     }
 
     private static async Task<BridgeState> AskImportAsync(OrderJournalHost host, IActorRef actor, object command)
@@ -54,7 +55,7 @@ internal static partial class PersistenceBridgeProbe
         DevelopmentOrderApproval approval, OrderGitBaseline baseline, string baselineRepository, bool knownFailure = false)
     {
         var claim = owner.CurrentOrder ?? throw new InvalidOperationException("Order claim missing.");
-        var actor = ImportFixtureActor(host, owner, root, source, baseline);
+        var actor = ImportFixtureActor(host, owner, root, source, baseline, knownFailure);
         var empty = await AskImportAsync(host, actor, new ReadState());
         host.Guard.RequireObserved();
         OrderCheck.Require(empty.Stage == 0 && empty.Ledger == new DevelopmentOrderOperationLedger(),
@@ -100,7 +101,7 @@ internal static partial class PersistenceBridgeProbe
         OrderGitBaseline baseline, bool knownFailure = false)
     {
         var claim = owner.CurrentOrder ?? throw new InvalidOperationException("Order claim missing.");
-        var actor = ImportFixtureActor(host, owner, root, source, baseline);
+        var actor = ImportFixtureActor(host, owner, root, source, baseline, knownFailure);
         var recovered = await AskImportAsync(host, actor, new ReadState());
         host.Guard.RequireObserved();
         if (knownFailure)
@@ -221,9 +222,11 @@ internal static partial class PersistenceBridgeProbe
         string root, string baselineRepository, bool knownFailure)
     {
         var claim = owner.CurrentOrder ?? throw new InvalidOperationException("Order claim missing.");
-        var context = new OrderImportedModelContext(origin.ImportedS01 ?? throw new InvalidOperationException("Import missing."), source);
+        var context = new OrderImportedModelContext(origin.ImportedS01 ?? throw new InvalidOperationException("Import missing."),
+            source, knownFailure);
         var formatterFiles = DevelopmentOrderFormatterVerifier.PrepareImported(owner, origin, model, context, baseline);
         var formatterContext = new ImportedGuestVerificationContext(origin, model, context, baseline);
+        var diagnostic = knownFailure ? VerifyFormatterDiagnosticFixture() : null;
         var formatter = await RunFixtureGuestAsync(formatterContext, formatterFiles, "S02",
             DevelopmentOrderFormatterVerifier.ExpectedStdout);
         if (knownFailure)
@@ -320,7 +323,7 @@ internal static partial class PersistenceBridgeProbe
                         {
                             executions++;
                             response = knownFailure && step == "S02"
-                                ? new(1, "", "synthetic private diagnostic must not enter journal")
+                                ? diagnostic ?? throw new InvalidOperationException("Diagnostic fixture missing.")
                                 : new(0, expectedStdout + "\n", "");
                         }
                         break;
@@ -356,8 +359,27 @@ internal static partial class PersistenceBridgeProbe
                 var candidate = pending.Ledger.LatestCandidate ?? throw new InvalidOperationException("Candidate missing.");
                 var known = OrderKnownFormatterFailure.FromProtected(owner, candidate, failure);
                 OrderCheck.Require(failure.Kind == GuestFailureKind.ExecutionNonzero && known.ExitCode == 1
+                    && known.Version == 2 && known.Diagnostic == OrderFormatterDiagnostic.CultureMinus
+                    && known.Feedback == OrderFormatterDiagnostic.CultureFeedback
                     && DevelopmentOrderWorkflow.Select(claim, pending.Ledger) == OrderWorkflowAction.ReconcilePending
                     && !known.Encode().Contains("synthetic private diagnostic", StringComparison.Ordinal), "ORDER_KNOWN_FAILURE_FIXTURE");
+                RejectImport(() => pending.Ledger.CompleteKnownFormatterFailure(claim, known with { Diagnostic = "untrusted" }));
+                RejectImport(() => pending.Ledger.CompleteKnownFormatterFailure(claim, known with { Version = 1 }));
+                byte[] protectedReport = owner.RequireOrderGuestFailure(failure);
+                var options = new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web)
+                { WriteIndented = true };
+                var report = System.Text.Json.JsonSerializer.Deserialize<DevelopmentSandboxRunner.SandboxRunReport>(protectedReport, options)
+                    ?? throw new InvalidOperationException("Diagnostic report missing.");
+                foreach (var invalid in new[]
+                {
+                    report with { FormatterDiagnostic = "untrusted" },
+                    report with { SchemaVersion = 5 },
+                    report with { TimedOut = true },
+                    report with { SandboxRemovalSucceeded = false }
+                })
+                    OrderCheck.Require(DevelopmentOrderGuestReconciliation.ClassifyFailure(request,
+                        System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(invalid, options)) == GuestFailureKind.Unconfirmed,
+                        "ORDER_FORMATTER_DIAGNOSTIC_REPORT_REJECT");
                 RejectImport(() => pending.Ledger.CompleteKnownFormatterFailure(claim, known with { CandidateHash = new string('0', 64) }));
                 RejectImport(() => pending.Ledger.CompleteKnownFormatterFailure(claim, known with { Feedback = "untrusted" }));
                 await RejectImportAsync(() => AskImportAsync(host, actor, new RecordFormatterFailure(failure with { ReportHash = new string('0', 64) })));
@@ -388,6 +410,32 @@ internal static partial class PersistenceBridgeProbe
             OrderCheck.Require(done.Ledger == pending.Ledger.CompleteGuest(outcome), "ORDER_IMPORTED_GUEST_COMPLETION_ACK");
             return done.Ledger;
         }
+    }
+
+    private static DevelopmentSandboxRunner.SandboxProcess VerifyFormatterDiagnosticFixture()
+    {
+        static DevelopmentSandboxRunner.SandboxProcess Execute(Func<int, int, int, string> format)
+        {
+            using var output = new StringWriter(System.Globalization.CultureInfo.InvariantCulture);
+            using var error = new StringWriter(System.Globalization.CultureInfo.InvariantCulture);
+            int code = HaMi.Agentic.Verification.PairFormatterDiagnostic.Verify(format, output, error);
+            return new(code, output.ToString(), error.ToString());
+        }
+
+        var failed = Execute((value, min, max) => $"{value} [{min},{max}]");
+        var passed = Execute((value, min, max) => FormattableString.Invariant($"{value} [{min},{max}]"));
+        var arbitrary = Execute((_, _, _) => "synthetic private diagnostic");
+        OrderCheck.Require(OrderFormatterDiagnostic.Observe(failed.ExitCode, failed.Output, failed.Error)
+            == OrderFormatterDiagnostic.CultureMinus && passed.ExitCode == 0
+            && DevelopmentOrderFormatterVerifier.MatchesOutput(passed.Output, passed.Error)
+            && arbitrary.ExitCode == 1 && arbitrary.Error.Length == 0
+            && OrderFormatterDiagnostic.Observe(arbitrary.ExitCode, arbitrary.Output, arbitrary.Error) is null
+            && OrderFormatterDiagnostic.Observe(0, failed.Output, failed.Error) is null
+            && OrderFormatterDiagnostic.Observe(1, "unexpected", failed.Error) is null
+            && OrderFormatterDiagnostic.Observe(1, "", failed.Error + "synthetic private diagnostic") is null,
+            "ORDER_FORMATTER_DIAGNOSTIC_FIXTURE");
+        Console.WriteLine("PASS: actual trusted formatter delegates, invariant success, culture mismatch diagnosis and redaction.");
+        return failed;
     }
 
     private static void RequireImportedState(DevelopmentOrderClaim claim, DevelopmentOrderOperationLedger ledger)

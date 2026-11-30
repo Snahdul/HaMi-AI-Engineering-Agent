@@ -88,6 +88,7 @@ internal static class DevelopmentOrderGuestReconciliation
         // Exact canonical runner format rejects duplicate/unknown/missing
         // fields, alternate encodings, and trailing or truncated data.
         if (report is null || !reportBytes.AsSpan().SequenceEqual(JsonSerializer.SerializeToUtf8Bytes(report, ReportOptions))
+            || report.FormatterDiagnostic is not null
             || !(report.SchemaVersion == 4 && report.VerifiedBy is null
                 || report.SchemaVersion == 5 && (reservation.Step == "S01"
                     && report.VerifiedBy == DevelopmentOrderCalculatorVerifier.Id
@@ -125,7 +126,8 @@ internal static class DevelopmentOrderGuestReconciliation
         }
 
         if (report is null || !bytes.AsSpan().SequenceEqual(JsonSerializer.SerializeToUtf8Bytes(report, ReportOptions))
-            || report.SchemaVersion is not (4 or 5) || report.VerifiedBy is not null
+            || !(report.SchemaVersion is 4 or 5 && report.FormatterDiagnostic is null
+                || OrderFormatterDiagnostic.IsValidReport(reservation, report)) || report.VerifiedBy is not null
             || report.RunId != runId || report.Project != "Demo.csproj" || report.Mode != "run"
             || report.SnapshotHash != reservation.SnapshotHash || report.TimedOut || !report.SandboxRemovalSucceeded
             || report.CreateMilliseconds < 0 || report.CopyMilliseconds < 0 || report.RestoreMilliseconds < 0

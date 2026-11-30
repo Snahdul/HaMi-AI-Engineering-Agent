@@ -107,4 +107,6 @@ internal sealed record OrderImportedS01(int Version, string JobId, string Archiv
 
 // Runtime-only context. The source is revalidated against protected storage;
 // the journal stores only the immutable descriptor and its evidence digest.
-internal sealed record OrderImportedModelContext(OrderImportedS01 Descriptor, FailedPairHandover Source);
+// The diagnostic harness is opt-in; its exact bytes are bound by the snapshot.
+internal sealed record OrderImportedModelContext(OrderImportedS01 Descriptor, FailedPairHandover Source,
+    bool UseFormatterDiagnostic = false);

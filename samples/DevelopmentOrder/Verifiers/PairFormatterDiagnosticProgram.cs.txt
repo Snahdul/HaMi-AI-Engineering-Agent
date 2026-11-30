@@ -1,0 +1,5 @@
+// TRUSTED: supplemental diagnosis without changing the historical verifier.
+using HaMi.Agentic.Cli.Features.Development;
+using HaMi.Agentic.Verification;
+
+return PairFormatterDiagnostic.Verify(PairFormatter.Format, Console.Out, Console.Error);

@@ -4814,8 +4814,11 @@ internal static partial class PersistenceBridgeProbe
             bool modelScenario, bool softScenario, bool calculatorScenario, string root,
             PairAcceptanceProfile? acceptance = null, string? baselineRepository = null,
             CancellationToken cancellationToken = default, FailedPairHandover? importSource = null,
-            OrderGitBaseline? importBaseline = null, bool liveImport = false, bool inspectHistoricalCorrection = false)
+            OrderGitBaseline? importBaseline = null, bool liveImport = false, bool inspectHistoricalCorrection = false,
+            bool formatterDiagnostics = false)
         {
+            OrderCheck.Require(!formatterDiagnostics || !liveImport && importSource is not null,
+                "ORDER_FORMATTER_DIAGNOSTIC_FIXTURE_ONLY");
             OrderCheck.Require(!inspectHistoricalCorrection || liveImport && importSource is not null
                 && claim.Binding.IssueNumber == FailedPairImport.CorrectionIssue
                 && claim.JobId == "2ab30716b6ee4c3295ceec7c5a95a60f", "ORDER_CORRECTION_INSPECTION_ACTOR");
@@ -4862,7 +4865,8 @@ internal static partial class PersistenceBridgeProbe
                     ? DevelopmentWorktreeGuard.ObserveOrderBaselineAsync(baselineRepository!, claim.Binding).GetAwaiter().GetResult()
                     : initialBaseline;
                 OrderImportedModelContext ContextFor(BridgeState view) => new(
-                    view.Ledger.ImportedS01 ?? throw new InvalidOperationException("Import missing."), importSource);
+                    view.Ledger.ImportedS01 ?? throw new InvalidOperationException("Import missing."), importSource,
+                    formatterDiagnostics);
                 DevelopmentOrderOperationLedger RequireView(DevelopmentOrderOperationLedger? view) =>
                     view ?? throw new InvalidOperationException("Imported history missing.");
                 OrderGuestOutcome ObserveImportedGuest(OrderGuestOutcome guest) => liveImport
@@ -4932,6 +4936,8 @@ internal static partial class PersistenceBridgeProbe
                         FormatterFiles(view), "S02", known.Failure.Reservation);
                     // The immutable live receipt is created only after the runner
                     // confirms removal independently. Re-read it, not raw logs.
+                    OrderCheck.Require(known.Diagnostic is null || formatterDiagnostics,
+                        "ORDER_KNOWN_FAILURE_DIAGNOSTIC_PROFILE");
                     OrderCheck.Require(known == OrderKnownFormatterFailure.FromProtected(owner, candidate, known.Failure),
                         "ORDER_KNOWN_FAILURE_READBACK");
                 }
