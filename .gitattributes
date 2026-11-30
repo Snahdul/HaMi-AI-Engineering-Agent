@@ -1,0 +1,11 @@
+# Own implementation sources: identical checkout bytes on Windows and Linux.
+# Expand this reviewed scope only after the tracked-blob inventory.
+src/HaMi.Agentic.Cli/**/*.cs text eol=lf
+tests/HaMi.Agentic.JobState.Probe/**/*.cs text eol=lf
+
+# Contracts, policies, prompts and sample fixtures can be byte-bound.
+# Preserve their Git blob bytes; do not normalize them as implementation code.
+contracts/** -text
+policies/** -text
+samples/** -text
+*.prompty -text

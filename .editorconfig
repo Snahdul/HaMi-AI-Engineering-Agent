@@ -1,7 +1,7 @@
 root = true
 
-# Deliberately do not normalize end_of_line: the Coding slice preserves
-# original source trivia (including LF / CRLF) when changing an expression.
+# Coding candidates and fixtures must retain their original bytes.
+# Only the repository's own CLI and probe C# sources have a fixed EOL below.
 [*.cs]
 indent_style = space
 indent_size = 4
@@ -12,3 +12,9 @@ insert_final_newline = true
 dotnet_diagnostic.CA2200.severity = warning
 # Cancellation must be forwarded or deliberately excluded at the call site.
 dotnet_diagnostic.CA2016.severity = error
+
+[src/HaMi.Agentic.Cli/**.cs]
+end_of_line = lf
+
+[tests/HaMi.Agentic.JobState.Probe/**.cs]
+end_of_line = lf
