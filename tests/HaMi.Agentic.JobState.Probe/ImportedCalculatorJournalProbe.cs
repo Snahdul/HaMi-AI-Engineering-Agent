@@ -116,6 +116,11 @@ internal static partial class PersistenceBridgeProbe
             try { await RejectImportAsync(() => AskImportAsync(host, actor, new ReadState())); }
             finally { File.WriteAllBytes(receipt, originalReceipt); }
             OrderCheck.Require(await AskImportAsync(host, actor, new ReadState()) == recovered, "ORDER_KNOWN_FAILURE_REPLAY_READBACK");
+            // Match the success fixture's final tamper check. Leave only the
+            // disposable import evidence invalid for the caller's readback.
+            byte[] originalImport = File.ReadAllBytes(evidencePath);
+            File.WriteAllBytes(evidencePath, [.. originalImport, 0x20]);
+            await RejectImportAsync(() => AskImportAsync(host, actor, new ReadState()));
             return;
         }
         OrderCheck.Require(recovered.Stage == 16 && recovered.Ledger == expected, "ORDER_IMPORTED_FINAL_REPLAY");
