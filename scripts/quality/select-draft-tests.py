@@ -226,7 +226,209 @@ def shadow_self_test():
     print("PASS: shadow matrix, dependency union, mandatory gates and full fallback.")
 
 
+
+# Internal shadow-only boundary. A future trusted CI adapter must authenticate
+# the reference and establish complete terminal run history; the data below
+# is not an authorization token and is never read from a candidate artifact.
+TRUSTED_PATHS = (".github/workflows", "scripts/quality", ".editorconfig",
+                 ".gitattributes", "Directory.Build.props",
+                 "Directory.Packages.props", "global.json")
+REFERENCE_KEYS = {"base", "head", "merge", "tree", "profile",
+                  "conclusion", "historyComplete", "historyInterrupted"}
+
+
+def cumulative_shadow_plan(event_name, event, current_merge, reference, read_git=git):
+    def fallback(reason):
+        plan = shadow_plan(None, {})
+        plan["reason"] = reason
+        return plan
+
+    def inspect(*args):
+        return read_git("--no-replace-objects", *args)
+
+    def parents(commit):
+        return inspect("rev-list", "--parents", "-n", "1", commit).decode("ascii").split()
+
+    def tree(commit):
+        return inspect("rev-parse", commit + "^{tree}").decode("ascii").strip()
+
+    try:
+        bounds = event_range(event_name, event)
+        if bounds is None:
+            return fallback("ineligible-event")
+        before, after, base = bounds
+        if not sha(current_merge) or not isinstance(reference, dict):
+            return fallback("missing-reference")
+        if (set(reference) != REFERENCE_KEYS
+                or reference["profile"] != FULL
+                or reference["conclusion"] != "success"
+                or reference["historyComplete"] is not True
+                or reference["historyInterrupted"] is not False
+                or not all(sha(reference[key]) for key in ("base", "head", "merge", "tree"))):
+            return fallback("unqualified-reference")
+        if reference["base"] != base or reference["head"] == after:
+            return fallback("reference-base-or-head-mismatch")
+        if (inspect("rev-parse", "HEAD").decode("ascii").strip() != current_merge
+                or parents(current_merge) != [current_merge, base, after]
+                or parents(reference["merge"]) != [reference["merge"], base, reference["head"]]
+                or tree(reference["merge"]) != reference["tree"]):
+            return fallback("merge-identity-mismatch")
+        current_tree = tree(current_merge)
+        if not sha(current_tree):
+            return fallback("merge-identity-mismatch")
+        inspect("merge-base", "--is-ancestor", reference["head"], before)
+        inspect("merge-base", "--is-ancestor", before, after)
+        if inspect("merge-base", reference["head"], base) != inspect("merge-base", after, base):
+            return fallback("merge-base-changed")
+
+        # Compare actual trees, not a workflow path string supplied by the PR.
+        # Both endpoints must use the exact quality infrastructure from base.
+        trusted = inspect("ls-tree", "-z", base, "--", *TRUSTED_PATHS)
+        if (not trusted or trusted != inspect("ls-tree", "-z", reference["merge"], "--", *TRUSTED_PATHS)
+                or trusted != inspect("ls-tree", "-z", current_merge, "--", *TRUSTED_PATHS)):
+            return fallback("quality-infrastructure-changed")
+        matrix = json.loads(inspect("show", base + ":scripts/quality/draft-test-impact.v1.json"))
+        raw = inspect("diff", "--raw", "--no-abbrev", "--no-renames", "--no-ext-diff",
+                      "--no-textconv", "-z", reference["merge"], current_merge, "--")
+        if not raw or not raw.endswith(b"\0"):
+            return fallback("missing-or-empty-diff")
+        entries = raw[:-1].split(b"\0")
+        if len(entries) % 2:
+            return fallback("malformed-diff")
+        changes = []
+        for offset in range(0, len(entries), 2):
+            meta = entries[offset].decode("ascii").split()
+            # Mode changes, symlinks, submodules, rename/delete/add and
+            # malformed or truncated records cannot qualify for selection.
+            if (len(meta) != 5 or meta[0] != ":100644" or meta[1] != "100644"
+                    or not sha(meta[2]) or not sha(meta[3]) or meta[2] == meta[3]
+                    or meta[4] != "M"):
+                return fallback("unsupported-change")
+            changes.append(("M", entries[offset + 1].decode("utf-8", errors="strict")))
+        plan = shadow_plan(changes, matrix)
+        plan.update({"referenceMerge": reference["merge"], "referenceTree": reference["tree"],
+                     "currentMerge": current_merge, "currentTree": current_tree,
+                     "base": base, "changedPaths": sorted(path for _, path in changes)})
+        return plan
+    except (KeyError, TypeError, AttributeError, OSError, ValueError, subprocess.SubprocessError):
+        return fallback("reference-or-git-unavailable")
+
+
+def cumulative_self_test():
+    import copy
+    import tempfile
+    matrix = Path(__file__).with_name("draft-test-impact.v1.json").read_bytes()
+    path = DEV + "DevelopmentOrderOperationLedgerTests.cs"
+
+    def require(condition):
+        if not condition:
+            raise AssertionError("Cumulative shadow regression")
+
+    with tempfile.TemporaryDirectory(prefix="hami-shadow-") as directory:
+        root = Path(directory)
+
+        def run(*args):
+            return subprocess.check_output(
+                ["git", "-C", directory, *args], stderr=subprocess.DEVNULL, timeout=15)
+
+        def write(relative, data):
+            target = root / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+
+        def commit(message):
+            run("add", "--all")
+            run("commit", "-m", message)
+            return run("rev-parse", "HEAD").decode("ascii").strip()
+
+        def merge(base, head):
+            run("checkout", "--detach", base)
+            run("merge", "--no-ff", "--no-edit", head)
+            return run("rev-parse", "HEAD").decode("ascii").strip()
+
+        run("init", "-b", "main")
+        run("config", "user.name", "HaMi shadow fixture")
+        run("config", "user.email", "shadow@example.invalid")
+        run("config", "commit.gpgsign", "false")
+        run("config", "core.autocrlf", "false")
+        run("config", "core.hooksPath", str(root / "no-hooks"))
+        write(path, b"baseline\n")
+        write("unknown.txt", b"baseline\n")
+        write(".github/workflows/dotnet.yml", b"fixture workflow\n")
+        write("scripts/quality/draft-test-impact.v1.json", matrix)
+        base = commit("base")
+        run("checkout", "-b", "candidate")
+        write(path, b"green\n")
+        green = commit("green")
+        ref_merge = merge(base, green)
+        proof = {"base": base, "head": green, "merge": ref_merge,
+                 "tree": run("rev-parse", "HEAD^{tree}").decode("ascii").strip(),
+                 "profile": FULL, "conclusion": "success",
+                 "historyComplete": True, "historyInterrupted": False}
+        run("checkout", "candidate")
+        write(path, b"intermediate\n")
+        before = commit("intermediate")
+        write(path, b"latest\n")
+        after = commit("latest")
+        current = merge(base, after)
+        event = {"action": "synchronize", "before": before, "after": after,
+                 "pull_request": {"draft": True, "labels": [],
+                                  "head": {"sha": after}, "base": {"sha": base}}}
+
+        def plan(candidate=proof, current_event=event, merge_commit=current):
+            return cumulative_shadow_plan("pull_request", current_event, merge_commit,
+                                          candidate, run)
+
+        def full(candidate=proof, current_event=event, merge_commit=current):
+            result = plan(candidate, current_event, merge_commit)
+            require(result["profile"] == FULL and result["groups"] == list(PROBE_GROUPS)
+                    and not result["omittedGroups"])
+
+        result = plan()
+        require(result["profile"] == "groups" and result["changedPaths"] == [path]
+                and result["referenceMerge"] == ref_merge and result["currentMerge"] == current)
+        full(None)
+        for key, value in (("conclusion", "failure"), ("conclusion", "cancelled"),
+                           ("profile", "groups"), ("historyComplete", False),
+                           ("historyInterrupted", True), ("tree", "a" * 40),
+                           ("base", "b" * 40), ("head", after), ("merge", current)):
+            full(dict(proof, **{key: value}))
+        full(merge_commit=after)
+        for action in ("opened", "ready_for_review", "reopened"):
+            full(current_event=dict(event, action=action))
+        forced = copy.deepcopy(event)
+        forced["pull_request"]["labels"] = [{"name": "ci:full"}]
+        full(current_event=forced)
+
+        # The unknown path was changed in an earlier push, not the last one.
+        # A last-push selector would only see the allowlisted C# path.
+        run("checkout", "candidate")
+        write("unknown.txt", b"earlier unreviewed change\n")
+        older = commit("unreviewed")
+        write(path, b"latest again\n")
+        newest = commit("allowlisted only")
+        merged = merge(base, newest)
+        later = copy.deepcopy(event)
+        later.update({"before": older, "after": newest})
+        later["pull_request"]["head"]["sha"] = newest
+        full(current_event=later, merge_commit=merged)
+
+        run("checkout", "candidate")
+        write(".github/workflows/dotnet.yml", b"changed workflow\n")
+        changed = commit("workflow change")
+        merged = merge(base, changed)
+        later.update({"before": newest, "after": changed})
+        later["pull_request"]["head"]["sha"] = changed
+        require(plan(current_event=later, merge_commit=merged)["reason"]
+                == "quality-infrastructure-changed")
+        full(current_event=later, merge_commit=merged)
+    print("PASS: cumulative merge-tree diff, qualified reference and full fallback.")
+
+
 def main():
+    if sys.argv[1:] == ["--cumulative-self-test"]:
+        cumulative_self_test()
+        return
     if sys.argv[1:] == ["--shadow-self-test"]:
         shadow_self_test()
         return
