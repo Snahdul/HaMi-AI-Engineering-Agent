@@ -1,0 +1,190 @@
+"""Read-only Draft shadow composition for the public HaMi Agent repository.
+
+This entry point is extracted from the protected base, never from a candidate.
+Its output is diagnostic only; it cannot set a CI execution profile.
+"""
+import json
+import os
+import re
+import runpy
+import subprocess
+import sys
+import urllib.request
+from pathlib import Path
+
+REPOSITORY = "Snahdul/HaMi-AI-Engineering-Agent"
+PREFIX = "repos/" + REPOSITORY
+WORKFLOW_ID = 421628858
+MAX_BYTES = 16 * 1024 * 1024
+FILES = ("observe-draft-shadow.py", "select-draft-tests.py", "draft-ci-reference.py")
+
+
+def require(condition):
+    if not condition:
+        raise ValueError("Invalid shadow context")
+
+
+def api_url(endpoint):
+    require(isinstance(endpoint, str) and endpoint.startswith(PREFIX + "/"))
+    suffix = endpoint[len(PREFIX) + 1:]
+    # The existing observer uses GitHub's exact SHA...SHA comparison route.
+    # Allow it explicitly; all other routes remain narrowly allowlisted.
+    routes = (
+        r"actions/runs/[1-9][0-9]*",
+        r"actions/runs/[1-9][0-9]*/attempts/1/jobs\?per_page=100",
+        r"actions/jobs/[1-9][0-9]*/logs",
+        r"actions/workflows/421628858/runs\?per_page=100&page=1",
+        r"git/commits/[0-9a-f]{40}",
+        r"git/trees/[0-9a-f]{40}",
+        r"compare/[0-9a-f]{40}\.\.\.[0-9a-f]{40}",
+    )
+    require(any(re.fullmatch(route, suffix) for route in routes))
+    return "https://api.github.com/" + endpoint
+
+
+class HttpsRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        require(newurl.startswith("https://"))
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def public_read(endpoint, raw=False):
+    # No authentication, GitHub token, secret or write permission is needed.
+    # API/log failures and public rate limits are conservative Full fallbacks.
+    request = urllib.request.Request(api_url(endpoint), headers={
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "HaMi-Draft-Shadow",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }, method="GET")
+    opener = urllib.request.build_opener(HttpsRedirect())
+    with opener.open(request, timeout=12) as response:
+        require(response.geturl().startswith("https://"))
+        data = response.read(MAX_BYTES + 1)
+    require(len(data) <= MAX_BYTES)
+    result = data.decode("utf-8", errors="strict")
+    return result if raw else json.loads(result)
+
+
+def select_reference(runs, current, identity):
+    require(type(runs["total_count"]) is int and isinstance(runs["workflow_runs"], list))
+    inventory = runs["workflow_runs"]
+    require(len(inventory) <= 100 and runs["total_count"] >= len(inventory))
+    numbers = [run["run_number"] for run in inventory]
+    ids = [run["id"] for run in inventory]
+    require(all(type(value) is int and value > 0 for value in numbers + ids))
+    require(len(numbers) == len(set(numbers)) and len(ids) == len(set(ids)))
+    candidates = []
+    for run in inventory:
+        if run["run_number"] >= current[1] or run["event"] != "pull_request":
+            continue
+        prs = run["pull_requests"]
+        if not any(pr["number"] == current[2] for pr in prs):
+            continue
+        value = identity(run, current[2])
+        if (value[4] == current[4] and value[3] != current[3]
+                and value[5:] == ("completed", "success")):
+            candidates.append(value)
+    # Do not silently search past a rejected candidate for a convenient PASS.
+    # observe_history verifies the chosen reference and the complete window.
+    return max(candidates, key=lambda value: value[1])[0] if candidates else None
+
+
+def git(*args):
+    return subprocess.check_output(["git", "--no-replace-objects", *args],
+                                   stderr=subprocess.DEVNULL, timeout=15)
+
+
+def fallback(reason):
+    return {"mode": "shadow", "profile": "full", "reason": reason,
+            "selectionAuthorized": False}
+
+
+def observe():
+    try:
+        require(os.environ.get("GITHUB_REPOSITORY") == REPOSITORY
+                and os.environ.get("GITHUB_REPOSITORY_ID") == "1461651272"
+                and os.environ.get("GITHUB_RUN_ATTEMPT") == "1"
+                and os.environ.get("GITHUB_EVENT_NAME") == "pull_request")
+        event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
+        base = event["pull_request"]["base"]["sha"]
+        merge = os.environ["GITHUB_SHA"]
+        require(all(re.fullmatch(r"[0-9a-f]{40}", value) and value != "0" * 40
+                    for value in (base, merge)))
+        require(git("rev-parse", "HEAD").decode("ascii").strip() == merge)
+        directory = Path(__file__).resolve().parent
+        for name in FILES:
+            require((directory / name).read_bytes() == git("show", base + ":scripts/quality/" + name))
+        selector = runpy.run_path(str(directory / "select-draft-tests.py"))
+        reference = runpy.run_path(str(directory / "draft-ci-reference.py"))
+        bounds = selector["event_range"]("pull_request", event)
+        if bounds is None:
+            return fallback("ineligible-event")
+        _, head, event_base = bounds
+        require(base == event_base)
+        trusted = selector["TRUSTED_PATHS"]
+        if git("ls-tree", "-z", base, "--", *trusted) != git("ls-tree", "-z", merge, "--", *trusted):
+            return fallback("quality-infrastructure-changed")
+        run_text = os.environ["GITHUB_RUN_ID"]
+        require(re.fullmatch(r"[1-9][0-9]{0,17}", run_text))
+        current_id = int(run_text)
+        number = event["number"]
+        current = reference["run_identity"](public_read(f"{PREFIX}/actions/runs/{current_id}"), number)
+        require(current[0] == current_id and current[3:5] == (head, base)
+                and current[5:] == ("in_progress", None))
+        inventory = public_read(f"{PREFIX}/actions/workflows/{WORKFLOW_ID}/runs?per_page=100&page=1")
+        reference_id = select_reference(inventory, current, reference["run_identity"])
+        if reference_id is None:
+            return fallback("missing-reference")
+        return selector["compose_shadow_plan"](
+            "pull_request", event, merge, reference_id, current_id,
+            lambda ref, run, pr: reference["observe_history"](ref, run, pr, public_read))
+    except (KeyError, TypeError, AttributeError, IndexError, OSError, ValueError,
+            OverflowError, subprocess.SubprocessError, SyntaxError):
+        return fallback("public-shadow-context-unavailable")
+
+
+def self_test():
+    current = (12, 12, 79, "head-new", "base", "in_progress", None)
+    def run(number, pr=79, head="head-old", base="base", status="completed", conclusion="success"):
+        return {"id": number, "run_number": number, "event": "pull_request",
+                "pull_requests": [{"number": pr}],
+                "identity": (number, number, pr, head, base, status, conclusion)}
+    def identity(value, pr):
+        require(value["identity"][2] == pr)
+        return value["identity"]
+    def inventory(*values):
+        return {"total_count": len(values), "workflow_runs": list(values)}
+    require(select_reference(inventory(run(8), run(10), run(11, pr=80)), current, identity) == 10)
+    require(select_reference(inventory(run(11, base="old"), run(10, head="head-new")), current, identity) is None)
+    require(select_reference(inventory(run(10), run(11, conclusion="failure")), current, identity) == 10)
+    try:
+        select_reference(inventory(run(10), run(10)), current, identity)
+    except ValueError:
+        pass
+    else:
+        raise ValueError("Duplicate run accepted")
+    require(api_url(f"{PREFIX}/actions/runs/12") == f"https://api.github.com/{PREFIX}/actions/runs/12")
+    comparison = f"{PREFIX}/compare/{'a' * 40}...{'b' * 40}"
+    require(api_url(comparison) == f"https://api.github.com/{comparison}")
+    for route in ("actions/runs/12/attempts/1/jobs?per_page=100",
+                  "actions/jobs/12/logs", "actions/workflows/421628858/runs?per_page=100&page=1",
+                  "git/commits/" + "a" * 40, "git/trees/" + "b" * 40):
+        require(api_url(f"{PREFIX}/{route}") == f"https://api.github.com/{PREFIX}/{route}")
+    for endpoint in ("https://example.com", PREFIX + "/../other", PREFIX + "/x#y",
+                     PREFIX + "/compare/../other", PREFIX + "/actions/runs/12?extra=1"):
+        try:
+            api_url(endpoint)
+        except ValueError:
+            continue
+        raise ValueError("Unsafe endpoint accepted")
+    require(fallback("test")["selectionAuthorized"] is False)
+    print("DRAFT_PUBLIC_SHADOW_SELF_TEST_PASS")
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--self-test"]:
+        self_test()
+    elif not sys.argv[1:]:
+        print("HAMI_SHADOW_PLAN=" + json.dumps(observe(), sort_keys=True))
+    else:
+        sys.exit(2)
