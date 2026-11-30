@@ -12,6 +12,10 @@ using Microsoft.Data.Sqlite;
 internal static partial class PersistenceBridgeProbe
 {
     internal const int Issue = 900001;
+    // Pair recovery includes real Git, SQLite and process restarts on CI.
+    // Leave wall-clock headroom in the disposable approval only; negative
+    // budget fixtures below request explicitly unaffordable work.
+    private const int PairFixtureWindowSeconds = 300;
     private static readonly TimeSpan Deadline = TimeSpan.FromSeconds(45);
     private static readonly byte[] AcceptedBytes = Encoding.UTF8.GetBytes("synthetic accepted S01");
     private static readonly string AcceptedHash = DevelopmentJobState.Hash(AcceptedBytes);
@@ -1741,19 +1745,83 @@ internal static partial class PersistenceBridgeProbe
     }
 
     internal static async Task RunAsync(string prefix, Func<string, string, Process> start,
-        Func<string, string, Task> expectOwnership)
+        Func<string, string, Task> expectOwnership, string? selected)
     {
-        await DevelopmentAiGenerator.SelfTestS01Async();
-        await DevelopmentAiGenerator.SelfTestS02Async();
-        await TestModelDispatchAsync(prefix);
-        await TestLiveGuestCaptureAsync(prefix);
-        foreach (string scenario in new[] { "accepted", "unknown", "failed", "guest", "guest-unknown", "guest-orphan",
+        if (ProbeTestPlan.Includes(selected, ProbeTestPlan.ModelDispatch))
+        {
+            await ProbeTestPlan.RunGroupAsync(ProbeTestPlan.ModelDispatch, async () =>
+            {
+                await DevelopmentAiGenerator.SelfTestS01Async();
+                await DevelopmentAiGenerator.SelfTestS02Async();
+                await TestModelDispatchAsync(prefix);
+            });
+        }
+        if (ProbeTestPlan.Includes(selected, ProbeTestPlan.GuestCapture))
+            await ProbeTestPlan.RunGroupAsync(ProbeTestPlan.GuestCapture, () => TestLiveGuestCaptureAsync(prefix));
+        string[] scenarios = [ "accepted", "unknown", "failed", "guest", "guest-unknown", "guest-orphan",
             "model-receipt", "model-orphan", "model-checkpoint", "model-generated", "model-rejected", "model-rejected-orphan", "model-accepted", "model-verified", "soft-stop",
             "model-formatter-receipt", "model-formatter-orphan", "model-formatter-checkpoint",
             "model-formatter-rejected", "model-formatter-rejected-orphan",
             "model-formatter-budget-hard", "model-formatter-budget-soft", "model-formatter-budget-hard-generated",
-            "model-final-pre-dispatch", "model-final-wrong-output", "model-final-orphan" })
+            "model-final-pre-dispatch", "model-final-wrong-output", "model-final-orphan"];
+        // Classify every original scenario even in a full run. Unknown additions
+        // fail instead of silently disappearing from focused execution.
+        var classified = scenarios.Select(scenario => (Scenario: scenario, Group: ProbeTestPlan.ScenarioGroup(scenario))).ToArray();
+        if (scenarios.Distinct(StringComparer.Ordinal).Count() != scenarios.Length)
+            throw new InvalidOperationException("Duplicate bridge scenario.");
+        string[] boundaries = ["s01-model", "s01-guest", "s02-guest", "final"];
+        // Independent expected inventory prevents a missing group from passing
+        // as an empty focused test.
+        var expectedCounts = new Dictionary<string, int>(StringComparer.Ordinal)
         {
+            [ProbeTestPlan.JournalCore] = 6,
+            [ProbeTestPlan.JournalModel] = 6,
+            [ProbeTestPlan.JournalFormatter] = 6,
+            [ProbeTestPlan.JournalFinal] = 4,
+            [ProbeTestPlan.JournalAdmission] = 4
+        };
+        if (classified.Length != expectedCounts.Values.Sum()
+            || expectedCounts.Any(group => classified.Count(item => item.Group == group.Key) != group.Value)
+            || boundaries.Length != 4 || boundaries.Distinct(StringComparer.Ordinal).Count() != boundaries.Length)
+            throw new InvalidOperationException("Incomplete bridge scenario inventory.");
+        // Preserve the original full-run scenario order. Group time is the sum
+        // of active scenario durations, excluding intervening other groups.
+        var progress = expectedCounts
+            .Where(group => ProbeTestPlan.Includes(selected, group.Key))
+            .ToDictionary(group => group.Key, group => (
+                Expected: group.Value + (group.Key == ProbeTestPlan.JournalAdmission ? boundaries.Length : 0),
+                Completed: 0,
+                Elapsed: TimeSpan.Zero), StringComparer.Ordinal);
+
+        Stopwatch BeginScenario(string group, string scenario)
+        {
+            var state = progress[group];
+            if (state.Completed >= state.Expected)
+                throw new InvalidOperationException("Unexpected bridge scenario: " + scenario);
+            if (state.Completed == 0)
+                Console.WriteLine("PROBE_GROUP_START: " + group);
+            Console.WriteLine("PROBE_SCENARIO_START: " + group + "/" + scenario);
+            return Stopwatch.StartNew();
+        }
+
+        void CompleteScenario(string group, string scenario, Stopwatch elapsed)
+        {
+            elapsed.Stop();
+            var state = progress[group];
+            state.Completed++;
+            state.Elapsed += elapsed.Elapsed;
+            progress[group] = state;
+            Console.WriteLine(FormattableString.Invariant($"PROBE_SCENARIO_PASS: {group}/{scenario}; elapsedMs={elapsed.ElapsedMilliseconds}"));
+            if (state.Completed == state.Expected)
+                Console.WriteLine(FormattableString.Invariant($"PROBE_GROUP_PASS: {group}; elapsedMs={(long)state.Elapsed.TotalMilliseconds}; scenarios={state.Completed}"));
+        }
+
+        foreach (var item in classified)
+        {
+            if (!ProbeTestPlan.Includes(selected, item.Group))
+                continue;
+            string scenario = item.Scenario;
+            var elapsed = BeginScenario(item.Group, scenario);
             bool unknown = scenario == "unknown";
             bool failed = scenario == "failed";
             bool guest = scenario == "guest";
@@ -2159,12 +2227,16 @@ internal static partial class PersistenceBridgeProbe
             {
                 DeleteCalculatorFixture(root);
             }
+            CompleteScenario(item.Group, scenario, elapsed);
         }
 
         // Other actual pair boundaries use the same guarded admission fold.
         // Each fixture stops at its target without attempting an extension.
-        foreach (string boundary in new[] { "s01-model", "s01-guest", "s02-guest", "final" })
+        foreach (string boundary in boundaries)
         {
+            if (!ProbeTestPlan.Includes(selected, ProbeTestPlan.JournalAdmission))
+                continue;
+            var elapsed = BeginScenario(ProbeTestPlan.JournalAdmission, boundary);
             string root = Path.Combine(Path.GetTempPath(), prefix + Guid.NewGuid().ToString("N"));
             _ = DevelopmentJobStateRoot.OpenOrderProbeFixture(root, create: true);
             try
@@ -2244,9 +2316,17 @@ internal static partial class PersistenceBridgeProbe
             {
                 DeleteCalculatorFixture(root);
             }
+            CompleteScenario(ProbeTestPlan.JournalAdmission, boundary, elapsed);
         }
 
-        await MeasurePairRecoveryAsync(prefix, start, expectOwnership);
+        if (progress.Values.Any(state => state.Completed != state.Expected))
+            throw new InvalidOperationException("Incomplete bridge group execution.");
+        if (ProbeTestPlan.Includes(selected, ProbeTestPlan.JournalEfficiency))
+            await ProbeTestPlan.RunGroupAsync(ProbeTestPlan.JournalEfficiency,
+                () => MeasurePairRecoveryAsync(prefix, start, expectOwnership));
+        // The historical summary describes the complete suite only.
+        if (selected is not null)
+            return;
         Console.WriteLine("PASS: all other actual pair admission boundaries persist hard stops before effects and recover blocked with unchanged protected evidence.");
         Console.WriteLine("PASS: actual calculator acceptance event survives Akka SQL process kill; protected candidate, report, scope and charged budget recovered without redispatch.");
         Console.WriteLine("PASS: calculator guest-complete crash before acceptance replays unaccepted; filesystem stage and evidence rechecked, one acceptance appended without redispatch.");
@@ -2477,8 +2557,9 @@ internal static partial class PersistenceBridgeProbe
         using var buffer = new MemoryStream();
         policyStream.CopyTo(buffer);
         var policyNode = JsonNode.Parse(Encoding.UTF8.GetString(buffer.ToArray()))!.AsObject();
-        // Only this disposable process fixture uses a tighter initial window.
-        policyNode["defaults"]!["elapsedSeconds"] = 120;
+        // Keep the original synthetic ledger-only fixture limits. The
+        // Git-bound pair fixture needs room for real platform startup/replay.
+        policyNode["defaults"]!["elapsedSeconds"] = gitBaseline is null ? 120 : PairFixtureWindowSeconds;
         if (safetyReserveSeconds is int safetySeconds)
             policyNode["safetyReserveSeconds"] = safetySeconds;
         var policy = DevelopmentOrderBudgetPolicy.Parse(Encoding.UTF8.GetBytes(policyNode.ToJsonString()));
@@ -2538,7 +2619,7 @@ internal static partial class PersistenceBridgeProbe
             ? mode[finalModePrefix.Length..] : "completed";
         bool successfulFormatter = continuous || mode == "bridge-model-resume-accepted" || finalCrash != "completed"
             || generateAfterExtension || pairStopStage is 10 or 13;
-        int expectedFormatterModelCharges = generateAfterExtension ? 160 : 70;
+        int expectedFormatterModelCharges = generateAfterExtension ? 60 + PairFixtureWindowSeconds : 70;
         int expectedPairCharges = expectedFormatterModelCharges + 10;
         bool calculatorScenario = pairStopStage != 0 || successfulFormatter || mode is "bridge-model-accepted"
             or "bridge-model-verified" or "bridge-model-resume-verified" || mode.StartsWith(formatterModePrefix, StringComparison.Ordinal);
@@ -2737,11 +2818,12 @@ internal static partial class PersistenceBridgeProbe
                     if (calculatorScenario)
                     {
                         if (pairStopStage == 1)
-                            return await StopPairBoundaryAsync(reservation with { ReservedSeconds = 100 });
+                            return await StopPairBoundaryAsync(reservation with { ReservedSeconds = limits.Seconds });
                         _ = await DevelopmentOrderAdmission.AdmitDecisionAsync(claim, current.Ledger, reservation,
                             PairRequiredAfter(1, policy), PersistPairAdmission);
                         if (current.Stage != 2 || current.Ledger.Pending != reservation)
-                            throw new InvalidOperationException("Calculator model was not admitted.");
+                            throw new InvalidOperationException(FormattableString.Invariant(
+                                $"Calculator model was not admitted: hard={current.Ledger.BudgetStop?.Reason ?? "none"}; soft={current.Ledger.SoftStop?.Reason ?? "none"}; windowSeconds={limits.Seconds}; remainingMs={current.Ledger.Remaining(limits, reservation.ObservedUtcTicks).TotalMilliseconds:F0}."));
                     }
                     else
                         current = await AdvanceAsync(DevelopmentOrderOperationLedger.EncodeReservation(reservation), 2);
@@ -2787,7 +2869,7 @@ internal static partial class PersistenceBridgeProbe
                         CreateCalculatorStage(root, owner, model);
                         var guest = DevelopmentOrderCalculatorVerifier.ProposeGuest(owner, model, 30, DateTime.UtcNow.Ticks);
                         if (pairStopStage == 7)
-                            return await StopPairBoundaryAsync(guest with { ReservedSeconds = 100 });
+                            return await StopPairBoundaryAsync(guest with { ReservedSeconds = limits.Seconds });
                         string source = Path.Combine(Path.GetTempPath(), "hami-calculator-recovery-" + Guid.NewGuid().ToString("N"));
                         Directory.CreateDirectory(source);
                         try
@@ -3325,7 +3407,7 @@ internal static partial class PersistenceBridgeProbe
                     var resumedObservation = DevelopmentOrderCompletion.ObserveModel(owner, current.Ledger);
                     var prepared = DevelopmentOrderFormatterVerifier.Prepare(owner, resumedInput, current.Ledger, afterExtensionInputs);
                     if (current.Stage != 10 || current.Ledger.BudgetRevision != 2 || current.Ledger.Sequence != 3
-                        || current.Ledger.ReservedSeconds != 160 || current.Ledger.Models != 2 || current.Ledger.Guests != 1
+                        || current.Ledger.ReservedSeconds != expectedFormatterModelCharges || current.Ledger.Models != 2 || current.Ledger.Guests != 1
                         || current.Ledger.StartedUtcTicks != originalAcceptance.StartedUtcTicks
                         || current.Ledger.AcceptedS01 != accepted || resumedObservation.Status != OrderModelRecoveryStatus.Generated
                         || !prepared["PairCalculator.cs"].AsSpan().SequenceEqual(owner.RequireOrderCandidate(accepted.Candidate))
@@ -3666,7 +3748,7 @@ internal static partial class PersistenceBridgeProbe
 
                     if (pairStopStage == 13)
                         return await StopPairBoundaryAsync(DevelopmentOrderIntegrationVerifier.ProposeGuest(owner,
-                            pairHistory, pairObservation, 100, DateTime.UtcNow.Ticks));
+                            pairHistory, pairObservation, limits.Seconds, DateTime.UtcNow.Ticks));
                     await TestIntegrationSnapshotAsync(owner, pairHistory, pairObservation, root, database, finalCrash,
                         request => DevelopmentOrderAdmission.AdmitDecisionAsync(claim, current.Ledger, request, [], PersistIntegration),
                         outcome => DevelopmentOrderCompletion.RecordGuestAsync(claim, current.Ledger, outcome, CompleteIntegration));
@@ -3797,7 +3879,7 @@ internal static partial class PersistenceBridgeProbe
                     if (await ReadAsync() != current || File.Exists(database + ".guest-dispatch-5"))
                         throw new InvalidOperationException("Formatter guest recovery mutated journal.");
                     Console.WriteLine("BRIDGE_PHASE: S02 guest " + (success ? "completed" : "pending blocked")
-                        + " recovered after process kill; 80s charge and exact protected evidence retained.");
+                        + FormattableString.Invariant($" recovered after process kill; {expectedPairCharges}s charge and exact protected evidence retained."));
                     Console.WriteLine("BRIDGE_CALCULATOR_RECOVERED");
                     return 0;
                 }
@@ -3896,7 +3978,7 @@ internal static partial class PersistenceBridgeProbe
 
                         if (pairStopStage == 10)
                             return await StopPairBoundaryAsync(DevelopmentOrderFormatterVerifier.ProposeGuest(owner,
-                                beforeFormatter, completedFormatter.Ledger, recoveredInputs, 100, DateTime.UtcNow.Ticks));
+                                beforeFormatter, completedFormatter.Ledger, recoveredInputs, limits.Seconds, DateTime.UtcNow.Ticks));
                         await TestFormatterSnapshotAsync(owner, beforeFormatter, completedFormatter.Ledger, recoveredInputs,
                             root, database, successfulFormatter,
                             request => DevelopmentOrderAdmission.AdmitDecisionAsync(claim, current.Ledger, request,
@@ -4062,9 +4144,21 @@ internal static partial class PersistenceBridgeProbe
 
                 if (formatterCrash is "budget-hard" or "budget-soft")
                 {
-                    int seconds = formatterCrash == "budget-hard" ? 100
-                        : limits.Seconds - acceptedState.Ledger.ReservedSeconds - acceptedState.Ledger.FinalReserveSeconds - 1;
-                    var stopRequest = actualRequest with { ReservedSeconds = seconds, ObservedUtcTicks = DateTime.UtcNow.Ticks };
+                    long observedAt = DateTime.UtcNow.Ticks;
+                    int availableSeconds = Math.Min(limits.Seconds - acceptedState.Ledger.ReservedSeconds,
+                        (int)acceptedState.Ledger.Remaining(limits, observedAt).TotalSeconds);
+                    // Hard stop exceeds the charged window. Soft stop admits
+                    // the immediate request plus FINAL, but not the mandatory
+                    // S02 guest; use the same observation for both checks.
+                    int seconds = formatterCrash == "budget-hard" ? limits.Seconds
+                        : availableSeconds - acceptedState.Ledger.FinalReserveSeconds - 1;
+                    if (seconds <= 0)
+                        throw new InvalidOperationException("Pair budget stop fixture has no remaining test window.");
+                    var stopRequest = actualRequest with { ReservedSeconds = seconds, ObservedUtcTicks = observedAt };
+                    string? hardDenial = acceptedState.Ledger.BudgetDenial(claim.JobId, limits, stopRequest);
+                    string? softDenial = acceptedState.Ledger.SoftStopDenial(claim.JobId, limits, stopRequest, formatterRequired);
+                    if (hardDenial != (formatterCrash == "budget-hard" ? "time" : null) || softDenial != "time")
+                        throw new InvalidOperationException("Pair budget stop fixture did not establish its intended boundary.");
                     var stopped = await DevelopmentOrderAdmission.AdmitDecisionAsync(claim, acceptedState.Ledger,
                         stopRequest, formatterRequired, PersistFormatter);
                     if (current.Stage != 8 || current.FormatterInputState != acceptedState.Ledger
@@ -4625,7 +4719,8 @@ internal static partial class PersistenceBridgeProbe
     {
         var next = ledger.BudgetRevision switch
         {
-            0 => (ledger.CurrentLimits ?? throw new InvalidOperationException("Pair limits missing.")) with { Seconds = 121 },
+            0 => (ledger.CurrentLimits ?? throw new InvalidOperationException("Pair limits missing.")) with
+            { Seconds = PairFixtureWindowSeconds + 1 },
             1 => policy.Maximums,
             _ => throw new InvalidOperationException("Unexpected pair extension revision.")
         };

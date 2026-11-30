@@ -220,10 +220,107 @@ internal static class Program
             return 1;
         }
 
+        // A separate offline platform-contract pilot, not a full regression
+        // or a permission to omit any existing CI gate.
+        if (args.Length == 1 && args[0] == "--platform-contract-self-test")
+        {
+            await RunPlatformContractAsync();
+            return 0;
+        }
+
+        if (args.Length == 1 && args[0] == "--list-groups")
+        {
+            foreach (string group in ProbeTestPlan.Groups)
+                Console.WriteLine(group);
+            return 0;
+        }
+
+        string? selected = null;
         if (args.Length != 0)
-            return 2;
-        PairAcceptanceProfile.SelfTest();
-        await PersistenceBridgeProbe.SelfTestAbandonmentAsync();
+        {
+            if (args.Length != 2 || args[0] != "--group"
+                || !ProbeTestPlan.Groups.Contains(args[1], StringComparer.Ordinal))
+                return 2;
+            selected = args[1];
+        }
+
+        var elapsed = Stopwatch.StartNew();
+        Console.WriteLine("PROBE_START: " + (selected ?? "full"));
+        if (ProbeTestPlan.Includes(selected, ProbeTestPlan.Profile))
+        {
+            await ProbeTestPlan.RunGroupAsync(ProbeTestPlan.Profile, async () =>
+            {
+                PairAcceptanceProfile.SelfTest();
+                await PersistenceBridgeProbe.SelfTestAbandonmentAsync();
+            });
+        }
+        if (ProbeTestPlan.Includes(selected, ProbeTestPlan.Ownership))
+            await ProbeTestPlan.RunGroupAsync(ProbeTestPlan.Ownership, RunOwnershipAsync);
+        if (selected is not (ProbeTestPlan.Profile or ProbeTestPlan.Ownership))
+            await PersistenceBridgeProbe.RunAsync(Prefix, Start,
+                (root, expected) => ExpectProbeAsync(root, expected, "bridge-probe"), selected);
+        Console.WriteLine(FormattableString.Invariant($"PROBE_PASS: {selected ?? "full"}; elapsedMs={elapsed.ElapsedMilliseconds}"));
+        return 0;
+    }
+
+    private static async Task RunPlatformContractAsync()
+    {
+        string platform = OperatingSystem.IsWindows() ? "windows"
+            : OperatingSystem.IsLinux() ? "linux"
+            : throw new PlatformNotSupportedException("Platform contract requires Windows or Linux.");
+        var total = Stopwatch.StartNew();
+        Console.WriteLine("PLATFORM_START: " + platform);
+
+        await RunCaseAsync("private-storage", () =>
+        {
+            DevelopmentJobStateRoot.SelfTest();
+            return Task.CompletedTask;
+        });
+        await RunCaseAsync("child-environment", () =>
+        {
+            TestPlatformChildEnvironment();
+            return Task.CompletedTask;
+        });
+        await RunCaseAsync("ownership-and-process-cleanup", RunOwnershipAsync);
+        await RunCaseAsync("native-journal-recovery", () => PersistenceBridgeProbe.RunAsync(
+            Prefix, Start, (root, expected) => ExpectProbeAsync(root, expected, "bridge-probe"),
+            ProbeTestPlan.JournalCore));
+
+        Console.WriteLine(FormattableString.Invariant($"PLATFORM_PASS: {platform}; elapsedMs={total.ElapsedMilliseconds}; cases=4"));
+
+        static async Task RunCaseAsync(string name, Func<Task> run)
+        {
+            Console.WriteLine("PLATFORM_CASE_START: " + name);
+            var elapsed = Stopwatch.StartNew();
+            await run();
+            Console.WriteLine(FormattableString.Invariant($"PLATFORM_CASE_PASS: {name}; elapsedMs={elapsed.ElapsedMilliseconds}"));
+        }
+    }
+
+    private static void TestPlatformChildEnvironment()
+    {
+        // Use synthetic values in a non-launched child only. Do not modify the
+        // current process environment or inspect real credentials.
+        var start = new ProcessStartInfo { UseShellExecute = false };
+        start.Environment.Clear();
+        start.Environment["PATH"] = "fixture-path";
+        start.Environment["SystemRoot"] = "fixture-windows";
+        start.Environment["HOME"] = "fixture-linux";
+        start.Environment["OPENAI_API_KEY"] = "fixture-secret";
+        start.Environment["GITHUB_TOKEN"] = "fixture-secret";
+        start.Environment["HAMI_UNREVIEWED_ENV"] = "fixture-secret";
+
+        DevelopmentChildEnvironment.RestrictSandboxProcess(start);
+        string platformName = OperatingSystem.IsWindows() ? "SystemRoot" : "HOME";
+        string platformValue = OperatingSystem.IsWindows() ? "fixture-windows" : "fixture-linux";
+        if (start.Environment.Count != 2
+            || !start.Environment.TryGetValue("PATH", out string? path) || path != "fixture-path"
+            || !start.Environment.TryGetValue(platformName, out string? value) || value != platformValue)
+            throw new InvalidOperationException("Platform child environment allowlist rejected.");
+    }
+
+    private static async Task RunOwnershipAsync()
+    {
         string fixture = Path.Combine(Path.GetTempPath(), Prefix + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(fixture);
         try
@@ -265,9 +362,6 @@ internal static class Program
             Console.WriteLine("PASS: cross-process exclusive ownership and abrupt termination retain claim.");
             await RunReservedTransportProbeAsync(fixture);
             await RunBackendLeaseProbeAsync();
-            await PersistenceBridgeProbe.RunAsync(Prefix, Start,
-                (root, expected) => ExpectProbeAsync(root, expected, "bridge-probe"));
-            return 0;
         }
         finally
         {
