@@ -9,6 +9,8 @@ internal static class DevelopmentOrderTests
     internal static void SelfTest(string repo)
     {
         DevelopmentOrderSchemaTests.SelfTest();
+        DevelopmentOrderCalculatorVerifier.SelfTest();
+        DevelopmentOrderFormatterVerifier.SelfTest();
         string plan = File.ReadAllText(Path.Combine(repo, "samples/DevelopmentOrder/pair-order.json"))
             .Replace("\r\n", "\n", StringComparison.Ordinal);
         if (!plan.EndsWith('\n'))
@@ -64,9 +66,50 @@ internal static class DevelopmentOrderTests
         RejectMutation(x => x["limits"]!["modelCalls"] = 3);
         RejectMutation(x => x["limits"]!["sandboxRuns"] = 4);
         RejectMutation(x => x["limits"]!["elapsedSeconds"] = 1801);
+        RejectMutation(x => x["steps"]![0]!["maxModelCalls"] = 0);
+        RejectMutation(x => x["steps"]![0]!["maxSandboxRuns"] = 0);
+        RejectMutation(x => x["steps"]![1]!["maxModelCalls"] = 0);
+        var correction = CorrectionFixture(plan);
+        var imported = Parse(Body(correction.ToJsonString() + "\n"));
+        if (!imported.ImportsAcceptedCalculator)
+            throw new InvalidOperationException("Imported predecessor lost.");
+        var originalPredecessor = correction["acceptedPredecessor"]!.DeepClone();
+        correction["acceptedPredecessor"]!["dispositionHash"] = new string('0', 64);
+        Reject(Body(correction.ToJsonString() + "\n"));
+        correction["acceptedPredecessor"] = originalPredecessor;
+        correction["steps"]![0]!["maxModelCalls"] = 1;
+        Reject(Body(correction.ToJsonString() + "\n"));
+        correction["steps"]![0]!["maxModelCalls"] = 0;
+        correction["issueNumber"] = 74;
+        Reject(Body(correction.ToJsonString() + "\n"));
+        var correctionPolicy = CorrectionPolicy();
+        if (correctionPolicy.Resolve(imported) != new OrderOperationLimits(1, 2, 1200, 0, 0, 1, 1, 1))
+            throw new InvalidOperationException("Imported budget regression.");
+        ExpectRejected(() => correctionPolicy.Resolve(order));
+        Console.WriteLine("PASS: fixed #74 predecessor plan, zero S01 effects, three-operation budget and tamper rejection.");
         Console.WriteLine("Development order schema, scope, dependencies, budgets and exact-byte identity self-test passed.");
-        DevelopmentOrderHandoverTests.SelfTest(plan);
+        var policy = DevelopmentOrderBudgetPolicy.Parse(File.ReadAllBytes(Path.Combine(repo,
+            "policies/development/pair-budget.fixture.policy.json")));
+        DevelopmentOrderHandoverTests.SelfTest(plan, policy);
     }
+
+    // Test fixture only; not a reviewed or authenticated successor order.
+    internal static JsonObject CorrectionFixture(string plan)
+    {
+        var correction = JsonNode.Parse(plan)!.AsObject();
+        correction["baseCommit"] = FailedPairImport.BaselineCommit;
+        correction["acceptedPredecessor"] = JsonNode.Parse("""
+            {"issueNumber":74,"jobId":"00565f56e7a24728bfe4866273a5d6ab","archiveHash":"616FD2DC5A862E98F73C8DF2E184F9511DB971714C42851218F4B1FD1B8BA2D4","evidenceHash":"6B0373123E8652AD1F1ED25AEE6F4274B80148F5BB5E550712256EC6B3353E93","dispositionHash":"A8F49E175F0C9CD574FB2C236105F781A0B1FB00AD89DD1CC927907FD04D740F","calculatorHash":"0BE8565E821C90C5BEB74C7CA8ED07030E38F9F8B481F0C5F85E5497FC7A6C69","byteCount":390,"reservedSeconds":1020,"approvalCommentId":"7255565818"}
+            """);
+        correction["limits"] = new JsonObject { ["modelCalls"] = 1, ["sandboxRuns"] = 2, ["elapsedSeconds"] = 1200 };
+        correction["steps"]![0]!["maxModelCalls"] = 0;
+        correction["steps"]![0]!["maxSandboxRuns"] = 0;
+        correction["steps"]![1]!["maxModelCalls"] = 1;
+        correction["steps"]![1]!["maxSandboxRuns"] = 1;
+        return correction;
+    }
+
+    internal static DevelopmentOrderBudgetPolicy CorrectionPolicy() => FailedPairImport.ReviewedPolicy();
 
     private static void ExpectRejected(Action action)
     {

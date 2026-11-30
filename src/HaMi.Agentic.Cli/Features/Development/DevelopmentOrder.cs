@@ -24,6 +24,7 @@ internal sealed class DevelopmentOrder
     internal string Plan { get; }
     internal JsonElement Document { get; }
     internal string Sha256 { get; }
+    internal bool ImportsAcceptedCalculator => Document.TryGetProperty("acceptedPredecessor", out _);
 
     internal static DevelopmentOrder ParseIssueBody(ReadOnlySpan<byte> body)
     {
@@ -122,10 +123,45 @@ internal sealed class DevelopmentOrder
         RequireDistinct(steps.Append(final).SelectMany(s => s.GetProperty("criteria").EnumerateArray()
             .Select(x => Text(x, "id"))), "ORDER_CRITERION_IDS");
 
-        JsonElement limits = root.GetProperty("limits");
-        Require(steps.Sum(s => Number(s, "maxModelCalls")) <= Number(limits, "modelCalls")
-            && steps.Sum(s => Number(s, "maxSandboxRuns")) + Number(final, "maxSandboxRuns")
-                <= Number(limits, "sandboxRuns"), "ORDER_BUDGET");
+        bool imports = root.TryGetProperty("acceptedPredecessor", out _);
+        if (imports)
+        {
+            Require(Number(root, "issueNumber") > FailedPairDisposition.Issue
+                && Text(root, "baseCommit") == FailedPairImport.BaselineCommit
+                && root.TryGetProperty("limits", out var correctionLimits)
+                && Number(correctionLimits, "modelCalls") == 1
+                && Number(correctionLimits, "sandboxRuns") == 2
+                && Number(correctionLimits, "elapsedSeconds") >= FailedPairImport.MinimumSeconds
+                && first.TryGetProperty("maxModelCalls", out var firstModels) && firstModels.GetInt32() == 0
+                && first.TryGetProperty("maxSandboxRuns", out var firstGuests) && firstGuests.GetInt32() == 0
+                && second.TryGetProperty("maxModelCalls", out var secondModels) && secondModels.GetInt32() == 1
+                && second.TryGetProperty("maxSandboxRuns", out var secondGuests) && secondGuests.GetInt32() == 1
+                && final.TryGetProperty("maxSandboxRuns", out var finalGuests) && finalGuests.GetInt32() == 1,
+                "ORDER_IMPORTED_PREDECESSOR_PLAN");
+        }
+        else
+        {
+            Require(!first.TryGetProperty("maxModelCalls", out var models) || models.GetInt32() > 0,
+                "ORDER_IMPORTED_PREDECESSOR_REQUIRED");
+            Require(!first.TryGetProperty("maxSandboxRuns", out var guests) || guests.GetInt32() > 0,
+                "ORDER_IMPORTED_PREDECESSOR_REQUIRED");
+        }
+        Require(!second.TryGetProperty("maxModelCalls", out var formatterModels) || formatterModels.GetInt32() > 0,
+            "ORDER_FORMATTER_BUDGET");
+        Require(!second.TryGetProperty("maxSandboxRuns", out var formatterGuests) || formatterGuests.GetInt32() > 0,
+            "ORDER_FORMATTER_BUDGET");
+
+        // Preserve the existing explicit-budget checks. Missing fields are
+        // resolved against the separately trusted policy at approval.
+        if (root.TryGetProperty("limits", out JsonElement limits))
+        {
+            if (steps.All(s => s.TryGetProperty("maxModelCalls", out _)))
+                Require(steps.Sum(s => Number(s, "maxModelCalls")) <= Number(limits, "modelCalls"), "ORDER_BUDGET");
+            if (steps.All(s => s.TryGetProperty("maxSandboxRuns", out _))
+                && final.TryGetProperty("maxSandboxRuns", out _))
+                Require(steps.Sum(s => Number(s, "maxSandboxRuns")) + Number(final, "maxSandboxRuns")
+                    <= Number(limits, "sandboxRuns"), "ORDER_BUDGET");
+        }
     }
 
     private static void RequireStep(JsonElement step, string id, string[] dependencies,
