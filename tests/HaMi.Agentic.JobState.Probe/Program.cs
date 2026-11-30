@@ -220,10 +220,40 @@ internal static class Program
             return 1;
         }
 
+        if (args.Length == 1 && args[0] == "--list-groups")
+        {
+            foreach (string group in ProbeTestPlan.Groups)
+                Console.WriteLine(group);
+            return 0;
+        }
+
+        string? selected = null;
         if (args.Length != 0)
-            return 2;
-        PairAcceptanceProfile.SelfTest();
-        await PersistenceBridgeProbe.SelfTestAbandonmentAsync();
+        {
+            if (args.Length != 2 || args[0] != "--group"
+                || !ProbeTestPlan.Groups.Contains(args[1], StringComparer.Ordinal))
+                return 2;
+            selected = args[1];
+        }
+
+        var elapsed = Stopwatch.StartNew();
+        Console.WriteLine("PROBE_START: " + (selected ?? "full"));
+        if (ProbeTestPlan.Includes(selected, ProbeTestPlan.Profile))
+        {
+            PairAcceptanceProfile.SelfTest();
+            await PersistenceBridgeProbe.SelfTestAbandonmentAsync();
+        }
+        if (ProbeTestPlan.Includes(selected, ProbeTestPlan.Ownership))
+            await RunOwnershipAsync();
+        if (selected is not (ProbeTestPlan.Profile or ProbeTestPlan.Ownership))
+            await PersistenceBridgeProbe.RunAsync(Prefix, Start,
+                (root, expected) => ExpectProbeAsync(root, expected, "bridge-probe"), selected);
+        Console.WriteLine(FormattableString.Invariant($"PROBE_PASS: {selected ?? "full"}; elapsedMs={elapsed.ElapsedMilliseconds}"));
+        return 0;
+    }
+
+    private static async Task RunOwnershipAsync()
+    {
         string fixture = Path.Combine(Path.GetTempPath(), Prefix + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(fixture);
         try
@@ -265,9 +295,6 @@ internal static class Program
             Console.WriteLine("PASS: cross-process exclusive ownership and abrupt termination retain claim.");
             await RunReservedTransportProbeAsync(fixture);
             await RunBackendLeaseProbeAsync();
-            await PersistenceBridgeProbe.RunAsync(Prefix, Start,
-                (root, expected) => ExpectProbeAsync(root, expected, "bridge-probe"));
-            return 0;
         }
         finally
         {

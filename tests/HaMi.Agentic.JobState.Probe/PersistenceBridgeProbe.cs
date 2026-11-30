@@ -1741,19 +1741,33 @@ internal static partial class PersistenceBridgeProbe
     }
 
     internal static async Task RunAsync(string prefix, Func<string, string, Process> start,
-        Func<string, string, Task> expectOwnership)
+        Func<string, string, Task> expectOwnership, string? selected)
     {
-        await DevelopmentAiGenerator.SelfTestS01Async();
-        await DevelopmentAiGenerator.SelfTestS02Async();
-        await TestModelDispatchAsync(prefix);
-        await TestLiveGuestCaptureAsync(prefix);
-        foreach (string scenario in new[] { "accepted", "unknown", "failed", "guest", "guest-unknown", "guest-orphan",
+        if (ProbeTestPlan.Includes(selected, ProbeTestPlan.ModelDispatch))
+        {
+            await DevelopmentAiGenerator.SelfTestS01Async();
+            await DevelopmentAiGenerator.SelfTestS02Async();
+            await TestModelDispatchAsync(prefix);
+        }
+        if (ProbeTestPlan.Includes(selected, ProbeTestPlan.GuestCapture))
+            await TestLiveGuestCaptureAsync(prefix);
+        string[] scenarios = [ "accepted", "unknown", "failed", "guest", "guest-unknown", "guest-orphan",
             "model-receipt", "model-orphan", "model-checkpoint", "model-generated", "model-rejected", "model-rejected-orphan", "model-accepted", "model-verified", "soft-stop",
             "model-formatter-receipt", "model-formatter-orphan", "model-formatter-checkpoint",
             "model-formatter-rejected", "model-formatter-rejected-orphan",
             "model-formatter-budget-hard", "model-formatter-budget-soft", "model-formatter-budget-hard-generated",
-            "model-final-pre-dispatch", "model-final-wrong-output", "model-final-orphan" })
+            "model-final-pre-dispatch", "model-final-wrong-output", "model-final-orphan"];
+        // Classify every original scenario even in a full run. Unknown additions
+        // fail instead of silently disappearing from focused execution.
+        var classified = scenarios.Select(scenario => (Scenario: scenario, Group: ProbeTestPlan.ScenarioGroup(scenario))).ToArray();
+        if (scenarios.Distinct(StringComparer.Ordinal).Count() != scenarios.Length)
+            throw new InvalidOperationException("Duplicate bridge scenario.");
+        foreach (var item in classified)
         {
+            if (!ProbeTestPlan.Includes(selected, item.Group))
+                continue;
+            string scenario = item.Scenario;
+            var elapsed = Stopwatch.StartNew();
             bool unknown = scenario == "unknown";
             bool failed = scenario == "failed";
             bool guest = scenario == "guest";
@@ -2159,12 +2173,16 @@ internal static partial class PersistenceBridgeProbe
             {
                 DeleteCalculatorFixture(root);
             }
+            Console.WriteLine(FormattableString.Invariant($"PROBE_SCENARIO_PASS: {item.Group}/{scenario}; elapsedMs={elapsed.ElapsedMilliseconds}"));
         }
 
         // Other actual pair boundaries use the same guarded admission fold.
         // Each fixture stops at its target without attempting an extension.
         foreach (string boundary in new[] { "s01-model", "s01-guest", "s02-guest", "final" })
         {
+            if (!ProbeTestPlan.Includes(selected, ProbeTestPlan.JournalAdmission))
+                continue;
+            var elapsed = Stopwatch.StartNew();
             string root = Path.Combine(Path.GetTempPath(), prefix + Guid.NewGuid().ToString("N"));
             _ = DevelopmentJobStateRoot.OpenOrderProbeFixture(root, create: true);
             try
@@ -2244,9 +2262,14 @@ internal static partial class PersistenceBridgeProbe
             {
                 DeleteCalculatorFixture(root);
             }
+            Console.WriteLine(FormattableString.Invariant($"PROBE_SCENARIO_PASS: {ProbeTestPlan.JournalAdmission}/{boundary}; elapsedMs={elapsed.ElapsedMilliseconds}"));
         }
 
-        await MeasurePairRecoveryAsync(prefix, start, expectOwnership);
+        if (ProbeTestPlan.Includes(selected, ProbeTestPlan.JournalEfficiency))
+            await MeasurePairRecoveryAsync(prefix, start, expectOwnership);
+        // The historical summary describes the complete suite only.
+        if (selected is not null)
+            return;
         Console.WriteLine("PASS: all other actual pair admission boundaries persist hard stops before effects and recover blocked with unchanged protected evidence.");
         Console.WriteLine("PASS: actual calculator acceptance event survives Akka SQL process kill; protected candidate, report, scope and charged budget recovered without redispatch.");
         Console.WriteLine("PASS: calculator guest-complete crash before acceptance replays unaccepted; filesystem stage and evidence rechecked, one acceptance appended without redispatch.");
