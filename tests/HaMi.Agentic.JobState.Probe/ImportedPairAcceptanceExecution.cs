@@ -207,26 +207,26 @@ internal static partial class PersistenceBridgeProbe
                         Console.WriteLine($"CORRECTION_IMPORTED_S01: job={jobId}; evidence={hash}; charged=0");
                         break;
                     case OrderWorkflowAction.GenerateFormatter:
-                    {
-                        var approval = await CurrentAuthorityAsync();
-                        var context = new OrderImportedModelContext(current.Ledger.ImportedS01
-                            ?? throw new InvalidOperationException("Import missing."), source);
-                        long now = DateTime.UtcNow.Ticks;
-                        var assignment = CorrectionAssignment(claim, now);
-                        OrderAgentProfile[] catalog = [new(assignment.Agent, true, ["csharp"])];
-                        DevelopmentOrderHandover.ValidateAssignment(approval, Guid.ParseExact(jobId, "N"), assignment, catalog);
-                        var request = current.Ledger.Propose(jobId, "S02", "model", 90, now,
-                            OrderOperationAgentBinding.FromAssignment(assignment));
-                        await AdmitAsync(request, new AdmitFormatter(request));
-                        await CurrentAuthorityAsync();
-                        var baseline = await DevelopmentWorktreeGuard.ObserveOrderBaselineAsync(baselineRepo, claim.Binding);
-                        var generated = await DevelopmentOrderModelDispatch.RunImportedS02Async(owner, current.Ledger, request,
-                            approval, assignment, catalog, context, baseline.Formatter, apiKey, CancellationToken.None);
-                        if (generated.Candidate is { } candidate)
-                            current = await AskAsync(new RecordFormatter(DevelopmentOrderOperationLedger.EncodeCandidate(candidate)));
-                        current = await AskAsync(new RecordFormatter(DevelopmentOrderOperationLedger.EncodeCompletion(generated.Completion)));
-                        break;
-                    }
+                        {
+                            var approval = await CurrentAuthorityAsync();
+                            var context = new OrderImportedModelContext(current.Ledger.ImportedS01
+                                ?? throw new InvalidOperationException("Import missing."), source);
+                            long now = DateTime.UtcNow.Ticks;
+                            var assignment = CorrectionAssignment(claim, now);
+                            OrderAgentProfile[] catalog = [new(assignment.Agent, true, ["csharp"])];
+                            DevelopmentOrderHandover.ValidateAssignment(approval, Guid.ParseExact(jobId, "N"), assignment, catalog);
+                            var request = current.Ledger.Propose(jobId, "S02", "model", 90, now,
+                                OrderOperationAgentBinding.FromAssignment(assignment));
+                            await AdmitAsync(request, new AdmitFormatter(request));
+                            await CurrentAuthorityAsync();
+                            var baseline = await DevelopmentWorktreeGuard.ObserveOrderBaselineAsync(baselineRepo, claim.Binding);
+                            var generated = await DevelopmentOrderModelDispatch.RunImportedS02Async(owner, current.Ledger, request,
+                                approval, assignment, catalog, context, baseline.Formatter, apiKey, CancellationToken.None);
+                            if (generated.Candidate is { } candidate)
+                                current = await AskAsync(new RecordFormatter(DevelopmentOrderOperationLedger.EncodeCandidate(candidate)));
+                            current = await AskAsync(new RecordFormatter(DevelopmentOrderOperationLedger.EncodeCompletion(generated.Completion)));
+                            break;
+                        }
                     case OrderWorkflowAction.VerifyFormatter:
                         await RunGuestAsync("S02");
                         break;

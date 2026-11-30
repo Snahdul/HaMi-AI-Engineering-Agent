@@ -5522,8 +5522,12 @@ internal static partial class PersistenceBridgeProbe
                         ? previous.Ledger.Checkpoint(claim, DevelopmentOrderOperationLedger.DecodeCandidate(evt))
                         : previous.Ledger.Complete(DevelopmentOrderOperationLedger.DecodeCompletion(evt));
                     _ = DevelopmentOrderWorkflow.Select(claim, modelLedger);
-                    return previous with { Stage = modelLedger.Pending is null ? 10 : 9, Ledger = modelLedger,
-                        FormatterModel = modelLedger.Pending is null ? modelLedger : null };
+                    return previous with
+                    {
+                        Stage = modelLedger.Pending is null ? 10 : 9,
+                        Ledger = modelLedger,
+                        FormatterModel = modelLedger.Pending is null ? modelLedger : null
+                    };
                 }
                 if (previous.Stage is 10 or 13)
                 {
@@ -5535,8 +5539,11 @@ internal static partial class PersistenceBridgeProbe
                     var decision = DevelopmentOrderAdmission.Decide(claim, previous.Ledger, request,
                         ImportedPairVerification.RequiredAfter(request.Step, request.Kind));
                     OrderCheck.Require(decision.Event == evt, "ORDER_IMPORTED_GUEST_ADMISSION_EVENT");
-                    return previous with { Stage = decision.Ledger.Pending is null ? previous.Stage : previous.Stage + 1,
-                        Ledger = decision.Ledger };
+                    return previous with
+                    {
+                        Stage = decision.Ledger.Pending is null ? previous.Stage : previous.Stage + 1,
+                        Ledger = decision.Ledger
+                    };
                 }
                 if (previous.Stage is 11 or 14)
                 {
