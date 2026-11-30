@@ -85,6 +85,13 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
     internal void RequireAcceptanceBackendIdle(int ownIssue)
     {
         OrderCheck.Require(ownIssue > 0, "ACCEPTANCE_REGISTRY_ISSUE");
+        RequireAcceptanceRegistryIdle(ownIssue);
+    }
+
+    internal void RequireCorrectionRegistryIdle() => RequireAcceptanceRegistryIdle(0);
+
+    private void RequireAcceptanceRegistryIdle(int ownIssue)
+    {
         using var backend = AcquireSandboxBackend();
         int count = 0;
         var abandoned = new HashSet<int>();
@@ -109,8 +116,10 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
             string prefix = Path.Combine(root, "issue-" + issue.ToString(CultureInfo.InvariantCulture));
             bool firstAbandoned = RegularFileExists(prefix + OrderAbandonment.Suffix);
             bool pairAbandoned = RegularFileExists(prefix + FailedPairDisposition.Suffix);
-            OrderCheck.Require(!(firstAbandoned && pairAbandoned), "ORDER_ABANDONMENT_CONFLICT");
-            if (firstAbandoned || pairAbandoned)
+            bool correctionFailed = RegularFileExists(prefix + FailedCorrectionDisposition.Suffix);
+            OrderCheck.Require((firstAbandoned ? 1 : 0) + (pairAbandoned ? 1 : 0) + (correctionFailed ? 1 : 0) <= 1,
+                "ORDER_ABANDONMENT_CONFLICT");
+            if (firstAbandoned || pairAbandoned || correctionFailed)
             {
                 if (abandoned.Add(issue))
                 {
@@ -123,8 +132,10 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
                         FileAccess.ReadWrite, FileShare.None);
                     if (firstAbandoned)
                         _ = ReadAbandonedOrder(prefix, issue, validatePrivateEntry!);
-                    else
+                    else if (pairAbandoned)
                         _ = ReadFailedPairDisposition(prefix, issue, validatePrivateEntry!);
+                    else
+                        _ = ReadFailedCorrectionDisposition(prefix, issue, validatePrivateEntry!);
                 }
 
                 continue;
@@ -141,6 +152,8 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
             OrderCheck.Require(state.Stage is DevelopmentJobState.Published or DevelopmentJobState.CandidateVerified
                 or DevelopmentJobState.Exhausted, "ACCEPTANCE_OTHER_EFFECT_UNKNOWN");
         }
+        if (ownIssue == 0)
+            OrderCheck.Require(abandoned.Contains(FailedPairImport.CorrectionIssue), "ORDER_CORRECTION_TERMINAL_MISSING");
     }
 
     // A successor must positively prove the exact predecessor disposition,
@@ -403,6 +416,23 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
         return disposition;
     }
 
+    private static FailedCorrectionDisposition ReadFailedCorrectionDisposition(string prefix, int issue,
+        Action<string, bool> validate)
+    {
+        OrderCheck.Require(issue == FailedPairImport.CorrectionIssue, "ORDER_CORRECTION_TERMINAL_ISSUE");
+        var files = Lease.ReadInterruptedCorrectionFiles(prefix, validate, terminal: true);
+        var claim = DevelopmentOrderClaim.Parse(files["issue-75.json"], issue);
+        _ = DevelopmentOrderArchive.Parse(files["issue-75.order-approval"], claim);
+        string path = prefix + FailedCorrectionDisposition.Suffix;
+        OrderCheck.Require(RegularFileExists(path), "ORDER_CORRECTION_TERMINAL_MISSING");
+        validate(path, false);
+        var disposition = OrderStorageJson.Decode<FailedCorrectionDisposition>(
+            DevelopmentJobEvidence.ReadBoundedFile(path, FailedCorrectionDisposition.MaxBytes),
+            FailedCorrectionDisposition.MaxBytes);
+        disposition.RequireBinding(claim, files);
+        return disposition;
+    }
+
     // The open file handle provides exclusive sharing across cooperating
     // processes. Keep the lock file permanently; never unlink a live lock.
     // The persisted state remains the claim even after the OS releases the handle.
@@ -446,7 +476,8 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
             {
                 _ = RegularFileExists(lockPath);
                 if (RegularFileExists(prefix + OrderAbandonment.Suffix)
-                    || RegularFileExists(prefix + FailedPairDisposition.Suffix))
+                    || RegularFileExists(prefix + FailedPairDisposition.Suffix)
+                    || RegularFileExists(prefix + FailedCorrectionDisposition.Suffix))
                     throw new InvalidOperationException("ORDER_ABANDONED");
                 // Never infer an uncommitted transition from an abandoned temp file.
                 // Preserve it for explicit reconciliation; no automatic deletion.
@@ -610,14 +641,39 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
             RequireOrderStorage();
             OrderCheck.Require(issue == FailedPairImport.CorrectionIssue, "ORDER_CORRECTION_INSPECTION_ISSUE");
             _ = RequireOrderJournal();
-            string root = Path.GetDirectoryName(journalPath)!;
-            const string name = "issue-75";
+            return ReadInterruptedCorrectionFiles(statePath[..^5], validatePrivateEntry!, terminal: false);
+        }
+
+        // Caller holds the original issue and backend leases and has replayed
+        // the private copy and confirmed guest absence immediately before this call.
+        internal FailedCorrectionDisposition TerminateFailedCorrection(DevelopmentOrderOperationLedger ledger,
+            string inspectorCommit, OrderGuestFailure failure, OrderIssueObservation authority)
+        {
+            var claim = CurrentOrder ?? throw new InvalidOperationException("Order claim missing.");
+            var files = ReadInterruptedCorrectionSnapshot();
+            var disposition = FailedCorrectionDisposition.Create(claim, ledger, files, inspectorCommit, failure, authority);
+            _ = RequireOrderGuestFailure(failure);
+            string prefix = statePath[..^5];
+            WriteNew(prefix + FailedCorrectionDisposition.Suffix,
+                OrderStorageJson.Encode(disposition, FailedCorrectionDisposition.MaxBytes));
+            OrderCheck.Require(ReadFailedCorrectionDisposition(prefix, issue, validatePrivateEntry!) == disposition,
+                "ORDER_CORRECTION_TERMINAL_READBACK");
+            return disposition;
+        }
+
+        internal static Dictionary<string, byte[]> ReadInterruptedCorrectionFiles(string prefix,
+            Action<string, bool> validate, bool terminal)
+        {
+            string root = Path.GetDirectoryName(prefix)!;
+            string name = Path.GetFileName(prefix);
+            OrderCheck.Require(name == "issue-75", "ORDER_CORRECTION_INSPECTION_ISSUE");
             string[] suffixes = [".json", ".order-approval", ".order.db",
                 ".order.db.candidate-1", ".order.db.evidence-1", ".order.db.model-dispatch-1",
                 ".order.db.imported-s01", ".order.db.snapshot-2", ".order.db.guest-dispatch-2",
                 ".order.db.guest-failure-2"];
             var names = suffixes.Select(suffix => name + suffix).ToArray();
-            string[] allowed = [.. names, name + ".lock"];
+            string[] allowed = terminal ? [.. names, name + ".lock", name + FailedCorrectionDisposition.Suffix]
+                : [.. names, name + ".lock"];
             OrderCheck.Require(Directory.EnumerateFileSystemEntries(root, name + ".*")
                 .Select(Path.GetFileName).ToHashSet(StringComparer.Ordinal).SetEquals(allowed),
                 "ORDER_CORRECTION_INSPECTION_SCOPE");
@@ -626,7 +682,7 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
             {
                 string path = Path.Combine(root, file);
                 OrderCheck.Require(RegularFileExists(path), "ORDER_CORRECTION_INSPECTION_FILE");
-                validatePrivateEntry!(path, false);
+                validate(path, false);
                 snapshot.Add(file, DevelopmentJobEvidence.ReadBoundedFile(path, 1024 * 1024));
             }
 

@@ -33,8 +33,12 @@ internal static class Program
             return await PersistenceBridgeProbe.InspectFailedFormatterAsync(args[1], args[2], args[3], args[4],
                 abandon: args[0] == "pair-acceptance-74-abandon");
 
-        if (args.Length == 5 && args[0] == "pair-correction-inspect")
-            return await PersistenceBridgeProbe.InspectFailedCorrectionAsync(args[1], args[2], args[3], args[4]);
+        if (args.Length == 5 && args[0] is "pair-correction-inspect" or "pair-correction-terminate")
+            return await PersistenceBridgeProbe.InspectFailedCorrectionAsync(args[1], args[2], args[3], args[4],
+                terminate: args[0] == "pair-correction-terminate");
+
+        if (args.Length == 3 && args[0] == "pair-correction-registry-check")
+            return await PersistenceBridgeProbe.VerifyCorrectionRegistryAsync(args[1], args[2]);
 
         if (args.Length == 1 && args[0] == "pair-acceptance-profile-self-test")
         {

@@ -7,7 +7,7 @@ internal static partial class PersistenceBridgeProbe
     // Historical #75 only. Replay a private copy and validate protected live
     // failure evidence. No approval mutation, journal append or dispatch.
     internal static async Task<int> InspectFailedCorrectionAsync(string hostRepository,
-        string baselineRepository, string inspectorCommit, string jobId)
+        string baselineRepository, string inspectorCommit, string jobId, bool terminate = false)
     {
         if (!OperatingSystem.IsWindows())
             throw new PlatformNotSupportedException("Pair acceptance inspection requires HaMi11.");
@@ -110,6 +110,24 @@ internal static partial class PersistenceBridgeProbe
         Console.WriteLine(FormattableString.Invariant(
             $"CORRECTION_INSPECTED: job={jobId}; stage={current.Stage}; sequence={ledger.Sequence}; models={ledger.Models}; guests={ledger.Guests}; charged={ledger.ReservedSeconds}; finalReserve={ledger.FinalReserveSeconds}; action={DevelopmentOrderWorkflow.Select(claim, ledger)}; start={ledger.StartedUtcTicks}; archive={claim.ArchiveHash}; evidence={FailedPairDisposition.HashEvidence(original)}; journal={journalHash}; calculator={imported.CalculatorHash}; candidate={candidate.ArtifactHash}; operation={reservation.OperationId}; run={failure.RunId}; failure={failure.Kind}; receipt={failureHash}; report={failure.ReportHash}"));
         Console.WriteLine("PASS: original protected evidence unchanged; imported S01 and live S02 failure verified; guest absent; no completion or dispatch.");
+        if (terminate)
+        {
+            using var gateway = new GitHubIssueGateway();
+            var authority = await gateway.ObserveOrderAsync(issue, CancellationToken.None);
+            await DevelopmentSandboxRunner.RequireRemovedAsync(failure.RunId);
+            var disposition = owner.TerminateFailedCorrection(ledger, inspectorCommit, failure, authority);
+            Console.WriteLine(FormattableString.Invariant(
+                $"CORRECTION_TERMINATED: job={disposition.JobId}; outcome=known-failed; charged={disposition.ReservedSeconds}; approval={disposition.Approval.Id}"));
+        }
+        return 0;
+    }
+
+    internal static async Task<int> VerifyCorrectionRegistryAsync(string hostRepository, string hostCommit)
+    {
+        hostRepository = Path.GetFullPath(hostRepository);
+        await PairAcceptanceEntry.RequireHostAsync(hostRepository, hostCommit);
+        DevelopmentJobStateRoot.Open(hostRepository, null).RequireCorrectionRegistryIdle();
+        Console.WriteLine("CORRECTION_REGISTRY_IDLE: all historical claims validated; no dispatch.");
         return 0;
     }
 
