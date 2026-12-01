@@ -10,6 +10,12 @@ internal static class Program
 
     private static async Task<int> Main(string[] args)
     {
+        if (args.Length == 2 && args[0] == "agent-selection-self-test")
+        {
+            await OrderAgentSelectionTests.SelfTestAsync(Path.GetFullPath(args[1]));
+            return 0;
+        }
+
         if (args.Length == 4 && args[0] == "pair-acceptance-74-start"
             || args.Length == 5 && args[0] == "pair-acceptance-74-resume")
             return await PairAcceptanceEntry.RunAsync(args);

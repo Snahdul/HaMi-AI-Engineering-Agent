@@ -334,6 +334,7 @@ internal static class DevelopmentAgentCommand
         CommandLineRouter.SelfTest();
         DevelopmentAgentContract.SelfTest();
         DevelopmentOrderTests.SelfTest(repo);
+        await OrderAgentSelectionTests.SelfTestAsync(repo);
         DevelopmentPublicationPolicy.SelfTest();
         DevelopmentJobStateTests.SelfTest();
         DevelopmentJobStateRoot.SelfTest();
