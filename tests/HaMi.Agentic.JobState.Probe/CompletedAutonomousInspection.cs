@@ -4,6 +4,17 @@ using HaMi.Agentic.Cli.Features.Development;
 
 internal static partial class PersistenceBridgeProbe
 {
+    internal static async Task<int> VerifyStatusRegistryAsync(string hostRepository, string hostCommit)
+    {
+        if (!OperatingSystem.IsWindows())
+            throw new PlatformNotSupportedException("Status acceptance requires HaMi11.");
+        hostRepository = Path.GetFullPath(hostRepository);
+        await PairAcceptanceEntry.RequireHostAsync(hostRepository, hostCommit);
+        DevelopmentJobStateRoot.Open(hostRepository, null).RequireStatusRegistryBeforeStart();
+        Console.WriteLine("STATUS_REGISTRY_READY: exact historical #80 terminal evidence and predecessor dispositions validated; no claim or dispatch.");
+        return 0;
+    }
+
     // Historical #80 only. No live approval, model credential, dispatch,
     // journal append to the original, or registry release in this command.
     internal static async Task<int> InspectCompletedAutonomousAsync(string hostRepository,

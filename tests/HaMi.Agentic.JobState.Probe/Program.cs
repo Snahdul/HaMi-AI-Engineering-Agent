@@ -10,6 +10,9 @@ internal static class Program
 
     private static async Task<int> Main(string[] args)
     {
+        if (args.Length == 3 && args[0] == "execution-status-registry-check")
+            return await PersistenceBridgeProbe.VerifyStatusRegistryAsync(args[1], args[2]);
+
         if (args.Length == 4 && args[0] == "autonomous-terminal-inspect")
             return await PersistenceBridgeProbe.InspectCompletedAutonomousAsync(args[1], args[2], args[3]);
 

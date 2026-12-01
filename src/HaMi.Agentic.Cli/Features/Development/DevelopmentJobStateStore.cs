@@ -90,11 +90,17 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
 
     internal void RequireCorrectionRegistryIdle() => RequireAcceptanceRegistryIdle(0);
 
-    private void RequireAcceptanceRegistryIdle(int ownIssue)
+    // Preflight before a claim exists: do not skip any #83 state. No new
+    // claim, disposition file, replay or dispatch is performed here.
+    internal void RequireStatusRegistryBeforeStart() =>
+        RequireAcceptanceRegistryIdle(OrderStatusContract.Issue, skipOwnIssue: false);
+
+    private void RequireAcceptanceRegistryIdle(int ownIssue, bool skipOwnIssue = true)
     {
         using var backend = AcquireSandboxBackend();
         int count = 0;
         var abandoned = new HashSet<int>();
+        bool completedAutonomous = false;
         foreach (string path in Directory.EnumerateFileSystemEntries(root))
         {
             OrderCheck.Require(++count <= 8192, "ACCEPTANCE_REGISTRY_SIZE");
@@ -106,14 +112,35 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
                     NumberStyles.None, CultureInfo.InvariantCulture, out int issue)
                 || issue <= 0 || name[..separator] != "issue-" + issue.ToString(CultureInfo.InvariantCulture))
                 throw new InvalidOperationException("ACCEPTANCE_REGISTRY_ENTRY");
-            if (issue == ownIssue)
+            if (issue == ownIssue && skipOwnIssue)
                 continue; // Caller holds the exact issue lease.
             string suffix = name[separator..];
             OrderCheck.Require(RegularFileExists(path), "ACCEPTANCE_REGISTRY_ENTRY");
             validatePrivateEntry!(path, false);
             if (suffix == ".lock")
                 continue;
+            OrderCheck.Require(issue != ownIssue, "ORDER_STATUS_EXISTING_CLAIM");
             string prefix = Path.Combine(root, "issue-" + issue.ToString(CultureInfo.InvariantCulture));
+            // #82 S05.4b: only the exact independently inspected terminal
+            // #80 bytes may be treated as settled for successor #83. This
+            // is not a general V2 disposition or a dispatch grant.
+            if (ownIssue == OrderStatusContract.Issue && issue == FailedPairImport.AutonomousLiveIssue)
+            {
+                if (!completedAutonomous)
+                {
+                    string lockPath = prefix + ".lock";
+                    OrderCheck.Require(RegularFileExists(lockPath), "ORDER_AUTONOMOUS_TERMINAL_LOCK");
+                    validatePrivateEntry!(lockPath, false);
+                    using var historical = new FileStream(lockPath, FileMode.Open,
+                        FileAccess.ReadWrite, FileShare.None);
+                    OrderCheck.Require(historical.Length == 0, "ORDER_AUTONOMOUS_TERMINAL_LOCK");
+                    var files = Lease.ReadCompletedAutonomousFiles(prefix, validatePrivateEntry!);
+                    RequireReviewedCompletedAutonomous(files);
+                    completedAutonomous = true;
+                }
+
+                continue;
+            }
             bool firstAbandoned = RegularFileExists(prefix + OrderAbandonment.Suffix);
             bool pairAbandoned = RegularFileExists(prefix + FailedPairDisposition.Suffix);
             bool correctionFailed = RegularFileExists(prefix + FailedCorrectionDisposition.Suffix);
@@ -152,8 +179,32 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
             OrderCheck.Require(state.Stage is DevelopmentJobState.Published or DevelopmentJobState.CandidateVerified
                 or DevelopmentJobState.Exhausted, "ACCEPTANCE_OTHER_EFFECT_UNKNOWN");
         }
-        if (ownIssue is 0 or FailedPairImport.AutonomousLiveIssue)
+        if (ownIssue is 0 or FailedPairImport.AutonomousLiveIssue or OrderStatusContract.Issue)
             OrderCheck.Require(abandoned.Contains(FailedPairImport.CorrectionIssue), "ORDER_CORRECTION_TERMINAL_MISSING");
+        if (ownIssue == OrderStatusContract.Issue)
+            OrderCheck.Require(completedAutonomous && abandoned.Contains(FailedPairDisposition.Issue),
+                "ORDER_STATUS_PREDECESSOR_TERMINAL_MISSING");
+    }
+
+    // Immutable reviewed evidence from #82 comment 7320867361, based on
+    // actual terminal replay, independent guest absence and byte equality.
+    // No new state is written, and an altered/missing inventory fails closed.
+    private static void RequireReviewedCompletedAutonomous(IReadOnlyDictionary<string, byte[]> files)
+    {
+        OrderCheck.Require(files.Count == 19
+            && FailedPairDisposition.HashEvidence(files) == "15CAFEB2AFD1B034D661F2A2303F66EBC1A23D8C78C60F4973B2DA31C61FDAF2"
+            && DevelopmentJobState.Hash(files["issue-80.order.db"]) == "991CA55FFDBBC4C1EBEE3763889A03092078C0C57E8C401E2243E17062963B9C",
+            "ORDER_AUTONOMOUS_TERMINAL_EVIDENCE");
+        var claim = DevelopmentOrderClaim.Parse(files["issue-80.json"], FailedPairImport.AutonomousLiveIssue);
+        var archive = DevelopmentOrderArchive.Parse(files["issue-80.order-approval"], claim);
+        var policy = FailedPairImport.ReviewedAutonomousPolicy();
+        OrderCheck.Require(claim.JobId == "61b2c43039c14d9d9c2dfcdfad6875f9"
+            && claim.ArchiveHash == "840C3829D1AE4F0C1321C86F9671749BA7EF3117ADB070F420D76784FBC5291E"
+            && FailedPairImport.IsAutonomousLiveBinding(claim.Binding)
+            && claim.Binding.OwnerId == 55017501 && claim.Binding.OwnerLogin == "Snahdul"
+            && claim.Binding.ApprovalCommentId == 7312023407
+            && claim.Binding.PolicyHash == policy.Sha256 && archive.EffectiveLimits == policy.Defaults,
+            "ORDER_AUTONOMOUS_TERMINAL_BINDING");
     }
 
     // A successor must positively prove the exact predecessor disposition,
