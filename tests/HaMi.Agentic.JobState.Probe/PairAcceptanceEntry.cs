@@ -83,22 +83,33 @@ internal static class PairAcceptanceEntry
 
     // Explicit HaMi11-only storage proof with real historical bytes and a
     // disposable synthetic successor. Never writes the account order registry.
-    internal static async Task<int> TestImportStorageAsync(string hostRepository, string baselineRepository, string hostCommit)
+    internal static async Task<int> TestImportStorageAsync(string hostRepository, string baselineRepository, string hostCommit,
+        bool knownFailure = false, bool autonomous = false, bool abortCorrection = false)
     {
+        OrderCheck.Require(!autonomous || knownFailure, "ORDER_AUTONOMOUS_FIXTURE_MODE");
+        OrderCheck.Require(!abortCorrection || autonomous, "ORDER_AUTONOMOUS_FIXTURE_ABORT_MODE");
         hostRepository = Path.GetFullPath(hostRepository);
         await RequireHostAsync(hostRepository, hostCommit);
         var accountStore = DevelopmentJobStateRoot.Open(hostRepository, null);
         var source = accountStore.RequireFailedPairHandover();
         string sample = File.ReadAllText(Path.Combine(hostRepository, "samples", "DevelopmentOrder", "pair-order.json"));
         var plan = DevelopmentOrderTests.CorrectionFixture(sample);
-        const int fixtureIssue = 900001;
+        const int fixtureIssue = FailedPairImport.AutonomousFixtureIssue;
         const string fixtureTitle = "[Synthetic] Historical calculator import storage only";
         plan["issueNumber"] = fixtureIssue;
         plan["title"] = fixtureTitle;
+        if (autonomous)
+        {
+            plan["limits"]!["modelCalls"] = 2;
+            plan["limits"]!["sandboxRuns"] = 3;
+            plan["limits"]!["elapsedSeconds"] = 1800;
+            plan["steps"]![1]!["maxModelCalls"] = 2;
+            plan["steps"]![1]!["maxSandboxRuns"] = 2;
+        }
         byte[] body = System.Text.Encoding.UTF8.GetBytes(
             "\x60\x60\x60hami-order-json\n" + plan.ToJsonString() + "\n\x60\x60\x60\n");
         var order = DevelopmentOrder.ParseIssueBody(body);
-        var policy = DevelopmentOrderTests.CorrectionPolicy();
+        var policy = autonomous ? FailedPairImport.ReviewedAutonomousPolicy() : DevelopmentOrderTests.CorrectionPolicy();
         var profile = new OrderReviewedProfile(GitHubIssueGateway.Repository, 55017501, "Snahdul",
             FailedPairImport.BaselineCommit,
             "5D9C0D4C46FB32F599FE7099108AC32D5383CEBEBC3E7A6F8D5848EB2A08CBFE",
@@ -137,7 +148,7 @@ internal static class PairAcceptanceEntry
                 {
                     evidencePath = host.Database + FailedPairImport.Suffix;
                     (evidenceHash, journaled) = await PersistenceBridgeProbe.RecordImportFixtureAsync(
-                        host, owner, root, source, approval, baseline, baselineRepository);
+                        host, owner, root, source, approval, baseline, baselineRepository, knownFailure, abortCorrection);
                     Reject(() => owner.StoreImportedCalculator(source));
                     await host.StopAsync();
                 }
@@ -159,13 +170,19 @@ internal static class PairAcceptanceEntry
                     rereadSource with { CalculatorSource = new byte[390] }));
                 using var host = await OrderJournalHost.OpenAsync(owner, first: false);
                 await PersistenceBridgeProbe.ReplayImportFixtureAsync(host, owner, root, rereadSource,
-                    journaled, evidencePath, baseline);
+                    journaled, evidencePath, baseline, knownFailure);
                 await host.StopAsync();
                 Reject(() => owner.RequireImportedCalculator(evidenceHash, rereadSource));
             }
 
             Console.WriteLine("PASS: real historical S01 persisted in isolated synthetic successor; reopened lease readback, duplicate and tamper rejection; no external dispatch.");
-            Console.WriteLine("PASS: imported S01, offline S02 model and two controlled guest receipts; terminal Akka replay, sequence 3, 930 s charged, no external dispatch; tampered evidence rejected.");
+            Console.WriteLine(autonomous
+                ? abortCorrection
+                    ? "PASS: correction provider abort survives reopened Akka journal and lease; sequence 3, 600 s charged, no redispatch."
+                    : "PASS: autonomous correction plus FINAL survives reopened Akka journal and lease; sequence 5, 1440 s charged; original failure retained."
+                : knownFailure
+                    ? "PASS: S02 known failure Akka replay, sequence 2, 510 s charged, FINAL reserve retained, no external dispatch; tampered evidence rejected."
+                    : "PASS: imported S01, offline S02 model and two controlled guest receipts; terminal Akka replay, sequence 3, 930 s charged, no external dispatch; tampered evidence rejected.");
         }
         finally
         {

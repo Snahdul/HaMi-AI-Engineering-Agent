@@ -17,12 +17,17 @@ internal static class Program
         if (args.Length == 3 && args[0] == "pair-acceptance-74-handover")
             return await PairAcceptanceEntry.InspectHandoverAsync(args[1], args[2]);
 
-        if (args.Length == 6 && args[0] == "pair-correction-start"
-            || args.Length == 7 && args[0] == "pair-correction-resume")
+        if (args.Length == 6 && args[0] is "pair-correction-start" or "autonomous-correction-start"
+            || args.Length == 7 && args[0] is "pair-correction-resume" or "autonomous-correction-resume")
             return await PersistenceBridgeProbe.RunImportedAcceptanceAsync(args);
 
-        if (args.Length == 4 && args[0] == "pair-acceptance-74-import-self-test")
-            return await PairAcceptanceEntry.TestImportStorageAsync(args[1], args[2], args[3]);
+        if (args.Length == 4 && args[0] is "pair-acceptance-74-import-self-test" or "pair-acceptance-74-import-failure-self-test")
+            return await PairAcceptanceEntry.TestImportStorageAsync(args[1], args[2], args[3],
+                knownFailure: args[0] == "pair-acceptance-74-import-failure-self-test");
+
+        if (args.Length == 4 && args[0] is "autonomous-correction-journal-success" or "autonomous-correction-journal-abort")
+            return await PairAcceptanceEntry.TestImportStorageAsync(args[1], args[2], args[3], true, true,
+                args[0] == "autonomous-correction-journal-abort");
 
         // Inspect only the historical, interrupted Issue #73 acceptance.
         if (args.Length == 5 && args[0] is "pair-acceptance-73-inspect" or "pair-acceptance-73-abandon")
@@ -32,6 +37,42 @@ internal static class Program
         if (args.Length == 5 && args[0] is "pair-acceptance-74-inspect" or "pair-acceptance-74-abandon")
             return await PersistenceBridgeProbe.InspectFailedFormatterAsync(args[1], args[2], args[3], args[4],
                 abandon: args[0] == "pair-acceptance-74-abandon");
+
+        if (args.Length == 5 && args[0] is "pair-correction-inspect" or "pair-correction-terminate")
+            return await PersistenceBridgeProbe.InspectFailedCorrectionAsync(args[1], args[2], args[3], args[4],
+                terminate: args[0] == "pair-correction-terminate");
+
+        if (args.Length == 3 && args[0] == "pair-correction-registry-check")
+            return await PersistenceBridgeProbe.VerifyCorrectionRegistryAsync(args[1], args[2]);
+
+        if (args.Length == 2 && args[0] == "autonomous-correction-plan-check")
+        {
+            var order = DevelopmentOrder.ParseIssueBody(File.ReadAllBytes(args[1]));
+            var policy = FailedPairImport.ReviewedAutonomousPolicy();
+            OrderCheck.Require(order.Sha256 == FailedPairImport.AutonomousLivePlanHash
+                && order.Document.GetProperty("issueNumber").GetInt32() == FailedPairImport.AutonomousLiveIssue
+                && policy.Resolve(order) == policy.Defaults, "ORDER_AUTONOMOUS_LIVE_PLAN");
+            // The same valid JSON with changed whitespace is not the reviewed plan.
+            var altered = DevelopmentOrder.ParseIssueBody(System.Text.Encoding.UTF8.GetBytes(
+                "\x60\x60\x60hami-order-json\n" + order.Plan + " \n\x60\x60\x60\n"));
+            OrderCheck.Require(altered.Sha256 != order.Sha256, "ORDER_AUTONOMOUS_LIVE_PLAN_MUTATION");
+            Reject(() => policy.Resolve(altered));
+            Console.WriteLine("PASS: pinned #80 plan and autonomous budget; changed plan rejected; no claim or dispatch.");
+            return 0;
+        }
+
+        if (args.Length == 1 && args[0] == "autonomous-correction-model-self-test")
+        {
+            AutonomousCorrectionModelProbe.Run();
+            await DevelopmentAiGenerator.SelfTestS02CorrectionAsync();
+            return 0;
+        }
+
+        if (args.Length == 1 && args[0] == "autonomous-correction-budget-self-test")
+        {
+            AutonomousCorrectionBudgetProbe.Run();
+            return 0;
+        }
 
         if (args.Length == 1 && args[0] == "pair-acceptance-profile-self-test")
         {
@@ -251,6 +292,7 @@ internal static class Program
             await ProbeTestPlan.RunGroupAsync(ProbeTestPlan.Profile, async () =>
             {
                 PairAcceptanceProfile.SelfTest();
+                AutonomousCorrectionBudgetProbe.Run();
                 await PersistenceBridgeProbe.SelfTestAbandonmentAsync();
             });
         }

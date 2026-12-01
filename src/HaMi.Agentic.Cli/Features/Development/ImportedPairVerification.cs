@@ -43,19 +43,22 @@ internal static class ImportedPairVerification
         var guest = ledger.LatestGuestOutcome ?? throw new InvalidOperationException("Guest missing.");
         guest.Validate(claim.ArchiveHash, guest.Reservation);
         var limits = ledger.CurrentLimits ?? throw new InvalidOperationException("Budget missing.");
-        OrderCheck.Require(FailedPairImport.IsCorrectionBudget(limits) && ledger.Sequence == 2
-            && ledger.S02Models == 1 && ledger.S02Guests == 1 && ledger.FinalGuests == 0
-            && ledger.S01Models == 0 && ledger.S01Guests == 0 && ledger.ReservedSeconds == 510
+        bool autonomous = FailedPairImport.IsAutonomousCorrectionBudget(limits);
+        int attempts = autonomous && ledger.FirstFormatterAttempt is not null ? 2 : 1;
+        OrderCheck.Require((FailedPairImport.IsCorrectionBudget(limits) || autonomous) && ledger.Sequence == 2 * attempts
+            && ledger.S02Models == attempts && ledger.S02Guests == attempts && ledger.FinalGuests == 0
+            && ledger.S01Models == 0 && ledger.S01Guests == 0 && ledger.ReservedSeconds == 510 * attempts
+            && ledger.CorrectionFailure is null
             && ledger.ArchiveHash == claim.ArchiveHash && ledger.PolicyHash == claim.Binding.PolicyHash
             && ledger.Pending is null && ledger.BudgetStop is null && ledger.SoftStop is null
             && ledger.AcceptedImportedPair is null && ledger.AcceptedS01 is null && ledger.AcceptedS02 is null
             && ledger.AcceptedOrder is null && pair.Version == 1 && pair.ArchiveHash == claim.ArchiveHash
             && pair.Predecessor == imported && pair.Candidate == candidate && pair.FormatterGuest == guest
             && pair.ScopeHash == claim.Binding.ScopeHash && candidate.Quality == "Generated"
-            && candidate.OperationId == claim.JobId + ":1"
+            && candidate.ValidateBinding(claim) == 2 * attempts - 1
             && ledger.LatestModelCompletion is { Outcome: "succeeded" } model && model.OperationId == candidate.OperationId
             && guest.Reservation is { Step: "S02", Kind: "guest", ReservedSeconds: 420 }
-            && guest.Reservation.OperationId == claim.JobId + ":2"
+            && guest.Reservation.OperationId == claim.JobId + (attempts == 1 ? ":2" : ":4")
             && ledger.LastOutcome == "succeeded"
             && ledger.LastEvidenceHash == DevelopmentJobState.Hash(OrderStorageJson.Encode(guest, DevelopmentOrderOperationLedger.EventMaxBytes))
             && ledger.Remaining(limits, pair.ObservedUtcTicks).Ticks >= 420 * TimeSpan.TicksPerSecond,
@@ -69,14 +72,17 @@ internal static class ImportedPairVerification
         var pair = ledger.AcceptedImportedPair ?? throw new InvalidOperationException("Pair missing.");
         var guest = ledger.LatestGuestOutcome ?? throw new InvalidOperationException("Final guest missing.");
         guest.Validate(claim.ArchiveHash, guest.Reservation);
-        OrderCheck.Require(ledger.ImportedS01 == pair.Predecessor && ledger.LatestCandidate == pair.Candidate
+        int attempts = ledger.FirstFormatterAttempt is null ? 1 : 2;
+        OrderCheck.Require((attempts == 1 || ledger.CurrentLimits is { } limits && FailedPairImport.IsAutonomousCorrectionBudget(limits))
+            && ledger.CorrectionFailure is null
+            && ledger.ImportedS01 == pair.Predecessor && ledger.LatestCandidate == pair.Candidate
             && ledger.AcceptedS01 is null && ledger.AcceptedS02 is null && ledger.AcceptedOrder is null
             && ledger.ArchiveHash == claim.ArchiveHash && ledger.PolicyHash == claim.Binding.PolicyHash
-            && ledger.Sequence == 3 && ledger.Models == 1 && ledger.Guests == 2 && ledger.FinalGuests == 1
-            && ledger.S01Models == 0 && ledger.S01Guests == 0 && ledger.ReservedSeconds == 930
+            && ledger.Sequence == 2 * attempts + 1 && ledger.Models == attempts && ledger.Guests == attempts + 1 && ledger.FinalGuests == 1
+            && ledger.S01Models == 0 && ledger.S01Guests == 0 && ledger.ReservedSeconds == 510 * attempts + 420
             && ledger.Pending is null && ledger.BudgetStop is null && ledger.SoftStop is null
             && terminal.Version == 1 && terminal.ArchiveHash == claim.ArchiveHash
-            && terminal.PairAcceptanceHash == Hash(pair) && terminal.GuestOperationId == claim.JobId + ":3"
+            && terminal.PairAcceptanceHash == Hash(pair) && terminal.GuestOperationId == claim.JobId + (attempts == 1 ? ":3" : ":5")
             && guest.Reservation is { Step: "FINAL", Kind: "guest", ReservedSeconds: 420 }
             && terminal.GuestOperationId == guest.Reservation.OperationId && terminal.GuestReportHash == guest.ReportHash
             && terminal.SnapshotHash == guest.Reservation.SnapshotHash && ledger.LastOutcome == "succeeded"
@@ -99,32 +105,78 @@ internal static class ImportedPairVerification
         var origin = initial.ImportS01(claim, imported);
         if (ledger.Sequence == 0)
             return Boundary(origin, OrderWorkflowAction.GenerateFormatter);
-        var model = ledger.Sequence == 1 && ledger.Pending is not null ? ledger.Pending : ledger.LatestModelReservation;
+        var first = ledger.FirstFormatterAttempt;
+        bool autonomous = FailedPairImport.IsAutonomousCorrectionBudget(limits);
+        OrderCheck.Require(first is null || autonomous && ledger.Sequence >= 3, "ORDER_CORRECTION_FIRST_HISTORY");
+        var model = ledger.Sequence == 1 && ledger.Pending is not null ? ledger.Pending : first?.Reservation ?? ledger.LatestModelReservation;
         var modelRequest = model ?? throw new InvalidOperationException("Model reservation missing.");
         var folded = origin.ReserveWithRequiredWork(claim.JobId, limits, modelRequest, RequiredAfter("S02", "model"));
-        if (ledger.LatestCandidate is { } candidate)
+        var candidate = first?.Candidate ?? ledger.LatestCandidate;
+        if (candidate is not null)
             folded = folded.Checkpoint(claim, candidate);
         if (ledger.Sequence == 1 && ledger.Pending is not null)
             return Match(folded, OrderWorkflowAction.ReconcilePending);
-        var completion = ledger.LatestModelCompletion ?? throw new InvalidOperationException("Model completion missing.");
+        var completion = first?.Completion ?? ledger.LatestModelCompletion ?? throw new InvalidOperationException("Model completion missing.");
         folded = folded.Complete(completion);
-        if (completion.Outcome == "failed" && ledger.LatestCandidate is null)
+        if (completion.Outcome == "failed" && candidate is null)
             return Match(folded, OrderWorkflowAction.ReviewRejectedModel);
-        OrderCheck.Require(completion.Outcome == "succeeded" && ledger.LatestCandidate is { Quality: "Generated" },
+        OrderCheck.Require(completion.Outcome == "succeeded" && candidate is { Quality: "Generated" },
             "ORDER_IMPORTED_MODEL_OUTCOME");
         if (ledger.Sequence == 1)
             return Boundary(folded, OrderWorkflowAction.VerifyFormatter);
         var formatter = ledger.AcceptedImportedPair?.FormatterGuest ?? ledger.LatestGuestOutcome;
-        var formatterRequest = ledger.Sequence == 2 && ledger.Pending is not null ? ledger.Pending : formatter?.Reservation;
+        var formatterRequest = ledger.Sequence == 2 && ledger.Pending is not null ? ledger.Pending
+            : ledger.KnownFormatterFailure?.Failure.Reservation ?? formatter?.Reservation;
         folded = folded.ReserveWithRequiredWork(claim.JobId, limits,
             formatterRequest ?? throw new InvalidOperationException("Formatter reservation missing."), RequiredAfter("S02", "guest"));
         if (ledger.Sequence == 2 && ledger.Pending is not null)
             return Match(folded, OrderWorkflowAction.ReconcilePending);
+        if (ledger.KnownFormatterFailure is { } known)
+        {
+            folded = folded.CompleteKnownFormatterFailure(claim, known);
+            if (!autonomous || !OrderRepairCriteria.MayRepairFormatter(known))
+                return Match(folded, OrderWorkflowAction.ReviewKnownFormatterFailure);
+            var correction = new OrderFormatterCorrection(candidate ?? throw new InvalidOperationException("First candidate missing."), known);
+            _ = correction.BindingHash(claim, imported);
+            if (ledger.Sequence == 2)
+                return Boundary(folded, OrderWorkflowAction.CorrectFormatter);
+            var correctedRequest = ledger.Sequence == 3 && ledger.Pending is not null ? ledger.Pending
+                : ledger.LatestModelReservation ?? throw new InvalidOperationException("Correction reservation missing.");
+            correction.RequireAssignment(claim, imported, correctedRequest);
+            folded = folded.ReserveWithRequiredWork(claim.JobId, limits, correctedRequest, RequiredAfter("S02", "model"));
+            if (ledger.LatestCandidate is { } corrected && corrected.OperationId == correctedRequest.OperationId)
+                folded = folded.Checkpoint(claim, corrected);
+            if (ledger.Sequence == 3 && ledger.Pending is not null)
+                return Match(folded, OrderWorkflowAction.ReconcilePending);
+            var correctedCompletion = ledger.LatestModelCompletion ?? throw new InvalidOperationException("Correction completion missing.");
+            folded = folded.Complete(correctedCompletion);
+            if (correctedCompletion.Outcome == "failed")
+            {
+                OrderCheck.Require(folded.LatestCandidate == candidate, "ORDER_CORRECTION_REJECTED_CANDIDATE");
+                return Match(folded, OrderWorkflowAction.ReviewRejectedModel);
+            }
+            var correctedCandidate = folded.LatestCandidate
+                ?? throw new InvalidOperationException("ORDER_CORRECTION_CANDIDATE");
+            OrderCheck.Require(correctedCandidate.Quality == "Generated"
+                && correctedCandidate.OperationId == correctedRequest.OperationId, "ORDER_CORRECTION_CANDIDATE");
+            if (OrderRepairCriteria.IsPreviouslyRejectedFormatter(known, correctedCandidate.ArtifactHash))
+                return Match(folded, OrderWorkflowAction.ReviewKnownFormatterFailure);
+            if (ledger.Sequence == 3)
+                return Boundary(folded, OrderWorkflowAction.VerifyFormatter);
+            var correctedGuest = ledger.Sequence == 4 && ledger.Pending is not null ? ledger.Pending
+                : ledger.CorrectionFailure?.Failure.Reservation ?? formatter?.Reservation
+                    ?? throw new InvalidOperationException("Correction guest missing.");
+            folded = folded.ReserveWithRequiredWork(claim.JobId, limits, correctedGuest, RequiredAfter("S02", "guest"));
+            if (ledger.Sequence == 4 && ledger.Pending is not null)
+                return Match(folded, OrderWorkflowAction.ReconcilePending);
+            if (ledger.CorrectionFailure is { } secondFailure)
+                return Match(folded.CompleteKnownFormatterFailure(claim, secondFailure), OrderWorkflowAction.ReviewKnownFormatterFailure);
+        }
         folded = folded.CompleteGuest(formatter ?? throw new InvalidOperationException("Formatter outcome missing."));
         if (ledger.AcceptedImportedPair is not { } pair)
             return Match(folded, OrderWorkflowAction.AcceptFormatter);
         folded = AcceptPair(claim, folded, pair);
-        if (ledger.Sequence == 2)
+        if (ledger.Sequence == folded.Sequence)
             return Boundary(folded, OrderWorkflowAction.VerifyIntegration);
         var finalRequest = ledger.Pending ?? ledger.LatestGuestOutcome?.Reservation
             ?? throw new InvalidOperationException("Final reservation missing.");
@@ -172,6 +224,7 @@ internal static class ImportedPairVerification
             "ORDER_IMPORTED_FINAL_HISTORY");
         var files = DevelopmentOrderFormatterVerifier.PrepareImported(owner, origin, model, context, baseline);
         files.Remove("PairFormatterVerifier.cs");
+        files.Remove("PairFormatterDiagnostic.cs");
         files["Program.cs"] = DevelopmentOrderIntegrationVerifier.ReadProgram();
         return files;
     }

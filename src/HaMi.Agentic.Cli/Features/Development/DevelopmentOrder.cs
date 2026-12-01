@@ -129,14 +129,20 @@ internal sealed class DevelopmentOrder
             Require(Number(root, "issueNumber") > FailedPairDisposition.Issue
                 && Text(root, "baseCommit") == FailedPairImport.BaselineCommit
                 && root.TryGetProperty("limits", out var correctionLimits)
-                && Number(correctionLimits, "modelCalls") == 1
-                && Number(correctionLimits, "sandboxRuns") == 2
-                && Number(correctionLimits, "elapsedSeconds") >= FailedPairImport.MinimumSeconds
                 && first.TryGetProperty("maxModelCalls", out var firstModels) && firstModels.GetInt32() == 0
                 && first.TryGetProperty("maxSandboxRuns", out var firstGuests) && firstGuests.GetInt32() == 0
-                && second.TryGetProperty("maxModelCalls", out var secondModels) && secondModels.GetInt32() == 1
-                && second.TryGetProperty("maxSandboxRuns", out var secondGuests) && secondGuests.GetInt32() == 1
-                && final.TryGetProperty("maxSandboxRuns", out var finalGuests) && finalGuests.GetInt32() == 1,
+                && second.TryGetProperty("maxModelCalls", out var secondModels)
+                && second.TryGetProperty("maxSandboxRuns", out var secondGuests)
+                && final.TryGetProperty("maxSandboxRuns", out var finalGuests) && finalGuests.GetInt32() == 1
+                && (Number(correctionLimits, "modelCalls") == 1
+                    && Number(correctionLimits, "sandboxRuns") == 2
+                    && Number(correctionLimits, "elapsedSeconds") >= FailedPairImport.MinimumSeconds
+                    && secondModels.GetInt32() == 1 && secondGuests.GetInt32() == 1
+                    || FailedPairImport.IsAutonomousIssue(Number(root, "issueNumber"))
+                    && FailedPairImport.IsAutonomousCorrectionBudget(new(
+                        Number(correctionLimits, "modelCalls"), Number(correctionLimits, "sandboxRuns"),
+                        Number(correctionLimits, "elapsedSeconds"), 0, 0,
+                        secondModels.GetInt32(), secondGuests.GetInt32(), finalGuests.GetInt32()))),
                 "ORDER_IMPORTED_PREDECESSOR_PLAN");
         }
         else

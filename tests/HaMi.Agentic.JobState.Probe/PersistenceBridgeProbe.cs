@@ -4731,6 +4731,7 @@ internal static partial class PersistenceBridgeProbe
     private sealed record RecordFormatter(string Event);
     private sealed record AdmitPair(OrderOperationReservation Request);
     private sealed record RecordFormatterGuest(OrderGuestOutcome Outcome);
+    private sealed record RecordFormatterFailure(OrderGuestFailure Failure);
     private sealed record AcceptFormatter;
     private sealed record RecordIntegrationGuest(OrderGuestOutcome Outcome);
     private sealed record AcceptOrder;
@@ -4764,7 +4765,8 @@ internal static partial class PersistenceBridgeProbe
         DevelopmentOrderOperationLedger? FormatterInputState = null, DevelopmentOrderOperationLedger? FormatterModel = null,
         DevelopmentOrderOperationLedger? FormatterGuest = null, DevelopmentOrderOperationLedger? PairAcceptance = null,
         DevelopmentOrderOperationLedger? FinalCompletion = null, DevelopmentOrderOperationLedger? PairBudgetOrigin = null,
-        string[]? PairBudgetEvents = null, DevelopmentOrderOperationLedger? OtherPairStopOrigin = null);
+        string[]? PairBudgetEvents = null, DevelopmentOrderOperationLedger? OtherPairStopOrigin = null,
+        DevelopmentOrderOperationLedger? FirstFormatterInput = null, DevelopmentOrderOperationLedger? FirstFormatterModel = null);
 
     private static OrderPairHistory RequirePairHistory(BridgeState state) =>
         new(state.CalculatorModel ?? throw new InvalidOperationException("Calculator model history missing."),
@@ -4813,8 +4815,15 @@ internal static partial class PersistenceBridgeProbe
             bool modelScenario, bool softScenario, bool calculatorScenario, string root,
             PairAcceptanceProfile? acceptance = null, string? baselineRepository = null,
             CancellationToken cancellationToken = default, FailedPairHandover? importSource = null,
-            OrderGitBaseline? importBaseline = null, bool liveImport = false)
+            OrderGitBaseline? importBaseline = null, bool liveImport = false, bool inspectHistoricalCorrection = false,
+            bool formatterDiagnostics = false)
         {
+            OrderCheck.Require(!formatterDiagnostics || importSource is not null
+                && (!liveImport || FailedPairImport.IsAutonomousLiveBinding(claim.Binding)),
+                "ORDER_FORMATTER_DIAGNOSTIC_PROFILE");
+            OrderCheck.Require(!inspectHistoricalCorrection || liveImport && importSource is not null
+                && claim.Binding.IssueNumber == FailedPairImport.CorrectionIssue
+                && claim.JobId == "2ab30716b6ee4c3295ceec7c5a95a60f", "ORDER_CORRECTION_INSPECTION_ACTOR");
             this.acceptance = acceptance;
             if (acceptance is not null)
             {
@@ -4837,7 +4846,13 @@ internal static partial class PersistenceBridgeProbe
             this.archive = archive;
             this.limits = limits;
             this.policy = policy;
-            bool correction = FailedPairImport.IsCorrectionBudget(limits);
+            bool autonomous = FailedPairImport.IsAutonomousCorrectionBudget(limits);
+            OrderCheck.Require(!autonomous || formatterDiagnostics
+                && (liveImport ? FailedPairImport.IsAutonomousLiveBinding(claim.Binding)
+                    : claim.Binding.IssueNumber == FailedPairImport.AutonomousFixtureIssue)
+                && policy.Sha256 == FailedPairImport.ReviewedAutonomousPolicy().Sha256,
+                "ORDER_AUTONOMOUS_PROFILE");
+            bool correction = FailedPairImport.IsCorrectionBudget(limits) || autonomous;
             OrderCheck.Require(correction == (importSource is not null), "ORDER_IMPORTED_S01_ACTOR_MODE");
             if (importSource is not null)
             {
@@ -4847,10 +4862,11 @@ internal static partial class PersistenceBridgeProbe
                     && archive.Binding == claim.Binding && archive.EffectiveLimits == limits
                     && policy.Sha256 == claim.Binding.PolicyHash && importBaseline is not null
                     && liveImport == (baselineRepository is not null)
-                    && (liveImport ? claim.Binding.IssueNumber == FailedPairImport.CorrectionIssue
-                        && claim.Binding.IssueId == FailedPairImport.CorrectionIssueId
-                        && claim.Binding.OrderHash == FailedPairImport.CorrectionPlanHash
-                        : claim.Binding.IssueNumber == 900001),
+                    && (liveImport ? (autonomous ? FailedPairImport.IsAutonomousLiveBinding(claim.Binding)
+                        : claim.Binding.IssueNumber == FailedPairImport.CorrectionIssue
+                            && claim.Binding.IssueId == FailedPairImport.CorrectionIssueId
+                            && claim.Binding.OrderHash == FailedPairImport.CorrectionPlanHash)
+                        : claim.Binding.IssueNumber == FailedPairImport.AutonomousFixtureIssue),
                     "ORDER_IMPORTED_S01_ACTOR_PROFILE");
                 var initialBaseline = importBaseline ?? throw new InvalidOperationException("Baseline missing.");
                 initialBaseline.RequireBinding(claim.Binding);
@@ -4858,7 +4874,10 @@ internal static partial class PersistenceBridgeProbe
                     ? DevelopmentWorktreeGuard.ObserveOrderBaselineAsync(baselineRepository!, claim.Binding).GetAwaiter().GetResult()
                     : initialBaseline;
                 OrderImportedModelContext ContextFor(BridgeState view) => new(
-                    view.Ledger.ImportedS01 ?? throw new InvalidOperationException("Import missing."), importSource);
+                    view.Ledger.ImportedS01 ?? throw new InvalidOperationException("Import missing."), importSource,
+                    formatterDiagnostics, view.FormatterInputState is { KnownFormatterFailure: { } failure } correctionOrigin
+                        ? new OrderFormatterCorrection(correctionOrigin.LatestCandidate
+                            ?? throw new InvalidOperationException("First candidate missing."), failure) : null);
                 DevelopmentOrderOperationLedger RequireView(DevelopmentOrderOperationLedger? view) =>
                     view ?? throw new InvalidOperationException("Imported history missing.");
                 OrderGuestOutcome ObserveImportedGuest(OrderGuestOutcome guest) => liveImport
@@ -4876,9 +4895,42 @@ internal static partial class PersistenceBridgeProbe
 
                 void RequireRecoveredEvidence(BridgeState view)
                 {
+                    if (inspectHistoricalCorrection)
+                        OrderCheck.Require(view.Stage == 11 && view.Ledger.Pending is { Step: "S02", Kind: "guest" }
+                            && view.FormatterGuest is null && view.FinalCompletion is null,
+                            "ORDER_CORRECTION_INSPECTION_STAGE");
                     if (view.Ledger.ImportedS01 is null)
                         return;
                     ContextFor(view).Descriptor.RequireEvidence(owner, importSource);
+                    if (view.Ledger.KnownFormatterFailure is { } known)
+                    {
+                        if (view.Ledger.FirstFormatterAttempt is { } first)
+                        {
+                            var firstModel = RequireView(view.FirstFormatterModel);
+                            OrderCheck.Require(firstModel.LatestCandidate == first.Candidate
+                                && firstModel.LatestModelReservation == first.Reservation
+                                && firstModel.LatestModelCompletion == first.Completion,
+                                "ORDER_CORRECTION_FIRST_HISTORY");
+                            var firstContext = new OrderImportedModelContext(ContextFor(view).Descriptor, importSource, formatterDiagnostics);
+                            var firstFiles = DevelopmentOrderFormatterVerifier.PrepareImported(owner,
+                                RequireView(view.FirstFormatterInput), firstModel, firstContext, ImportBaseline());
+                            ImportedPairVerification.RequireSnapshot(owner, firstModel, firstFiles, "S02", known.Failure.Reservation);
+                            OrderCheck.Require(known == OrderKnownFormatterFailure.FromProtected(owner, first.Candidate, known.Failure),
+                                "ORDER_CORRECTION_FIRST_FAILURE_READBACK");
+                        }
+                        else
+                        {
+                            OrderCheck.Require(view.Stage == 17, "ORDER_KNOWN_FAILURE_REPLAY_STAGE");
+                            RequireKnownFailure(view, known);
+                            return;
+                        }
+                    }
+                    if (view.Stage == 17)
+                    {
+                        RequireKnownFailure(view, view.Ledger.CorrectionFailure
+                            ?? throw new InvalidOperationException("Correction failure missing."));
+                        return;
+                    }
                     if (view.Stage is 9 or 10)
                         DevelopmentOrderModelReconciliation.Observe(owner, view.Ledger, ContextFor(view));
                     if (view.Stage >= 11)
@@ -4887,6 +4939,8 @@ internal static partial class PersistenceBridgeProbe
                         var guest = view.FormatterGuest?.LatestGuestOutcome;
                         var reservation = guest?.Reservation ?? view.Ledger.Pending
                             ?? throw new InvalidOperationException("Formatter reservation missing.");
+                        if (inspectHistoricalCorrection)
+                            RestoreHistoricalCorrectionVerifierBytes(files, reservation);
                         ImportedPairVerification.RequireSnapshot(owner, RequireView(view.FormatterModel), files, "S02", reservation);
                         if (guest is not null)
                         {
@@ -4907,6 +4961,19 @@ internal static partial class PersistenceBridgeProbe
                                     RequireView(view.FinalCompletion), FinalFiles(view), "FINAL", ObserveImportedGuest(final));
                         }
                     }
+                }
+
+                void RequireKnownFailure(BridgeState view, OrderKnownFormatterFailure known)
+                {
+                    var candidate = view.Ledger.LatestCandidate ?? throw new InvalidOperationException("Candidate missing.");
+                    ImportedPairVerification.RequireSnapshot(owner, RequireView(view.FormatterModel),
+                        FormatterFiles(view), "S02", known.Failure.Reservation);
+                    // The immutable live receipt is created only after the runner
+                    // confirms removal independently. Re-read it, not raw logs.
+                    OrderCheck.Require(known.Diagnostic is null || formatterDiagnostics,
+                        "ORDER_KNOWN_FAILURE_DIAGNOSTIC_PROFILE");
+                    OrderCheck.Require(known == OrderKnownFormatterFailure.FromProtected(owner, candidate, known.Failure),
+                        "ORDER_KNOWN_FAILURE_READBACK");
                 }
 
                 void AppendImported(string evt, BridgeState next)
@@ -4934,6 +5001,9 @@ internal static partial class PersistenceBridgeProbe
                         Sender.Tell(new Status.Failure(ex));
                     }
                 });
+                // Historical inspection can only replay and read state.
+                if (inspectHistoricalCorrection)
+                    return;
                 Command<Advance>(command =>
                 {
                     try
@@ -4979,13 +5049,21 @@ internal static partial class PersistenceBridgeProbe
                 {
                     try
                     {
-                        OrderCheck.Require(recovered && state.Stage == 8
+                        OrderCheck.Require(recovered && (state.Stage == 8 || autonomous && state.Stage == 17)
                             && state.Ledger.BudgetStop is null && state.Ledger.SoftStop is null,
                             "ORDER_IMPORTED_S02_ADMISSION");
+                        if (state.Stage == 17)
+                        {
+                            var known = state.Ledger.KnownFormatterFailure ?? throw new InvalidOperationException("First failure missing.");
+                            RequireKnownFailure(state, known);
+                            new OrderFormatterCorrection(state.Ledger.LatestCandidate
+                                ?? throw new InvalidOperationException("First candidate missing."), known)
+                                .RequireAssignment(claim, ContextFor(state).Descriptor, command.Request);
+                        }
                         var descriptor = state.Ledger.ImportedS01 ?? throw new InvalidOperationException("Import missing.");
                         descriptor.RequireEvidence(owner, importSource);
                         if (liveCorrection)
-                            RequireCorrectionAssignment(claim, command.Request);
+                            RequireCorrectionAssignment(claim, state.Ledger, command.Request);
                         var decision = DevelopmentOrderAdmission.Decide(claim, state.Ledger, command.Request,
                             [new("S02", "guest", 420), new("FINAL", "guest", 420)]);
                         BridgeState next = Next(state, decision.Event);
@@ -5007,7 +5085,7 @@ internal static partial class PersistenceBridgeProbe
                     {
                         OrderCheck.Require(recovered && state.Stage == 9, "ORDER_IMPORTED_S02_RECORD");
                         var descriptor = state.Ledger.ImportedS01 ?? throw new InvalidOperationException("Import missing.");
-                        var context = new OrderImportedModelContext(descriptor, importSource);
+                        var context = ContextFor(state);
                         descriptor.RequireEvidence(owner, importSource);
                         BridgeState next = Next(state, command.Event);
                         var observation = DevelopmentOrderModelReconciliation.Observe(owner, next.Ledger, context);
@@ -5061,6 +5139,23 @@ internal static partial class PersistenceBridgeProbe
                 {
                     try { RecordImportedGuest(command.Outcome, 11); }
                     catch (Exception ex) when (ex is InvalidOperationException or IOException) { Sender.Tell(new Status.Failure(ex)); }
+                });
+                Command<RecordFormatterFailure>(command =>
+                {
+                    try
+                    {
+                        OrderCheck.Require(recovered && state.Stage == 11 && state.Ledger.Pending == command.Failure.Reservation,
+                            "ORDER_KNOWN_FAILURE_RECORD");
+                        var candidate = state.Ledger.LatestCandidate ?? throw new InvalidOperationException("Candidate missing.");
+                        var known = OrderKnownFormatterFailure.FromProtected(owner, candidate, command.Failure);
+                        RequireKnownFailure(state, known);
+                        string evt = known.Encode();
+                        AppendImported(evt, Next(state, evt));
+                    }
+                    catch (Exception ex) when (ex is InvalidOperationException or IOException or System.Text.Json.JsonException)
+                    {
+                        Sender.Tell(new Status.Failure(ex));
+                    }
                 });
                 Command<RecordIntegrationGuest>(command =>
                 {
@@ -5588,7 +5683,7 @@ internal static partial class PersistenceBridgeProbe
                     Stage = 1,
                     Ledger = previous.Ledger.Start(DevelopmentOrderOperationLedger.DecodeStart(evt), claim.ArchiveHash, limits, policy)
                 };
-            if (FailedPairImport.IsCorrectionBudget(limits))
+            if (FailedPairImport.IsCorrectionBudget(limits) || FailedPairImport.IsAutonomousCorrectionBudget(limits))
             {
                 if (previous.Stage == 1)
                     return previous with
@@ -5597,7 +5692,7 @@ internal static partial class PersistenceBridgeProbe
                         Ledger = previous.Ledger.ImportS01(claim, DevelopmentOrderOperationLedger.DecodeImportedS01(evt)),
                         FormatterInputState = previous.Ledger.ImportS01(claim, DevelopmentOrderOperationLedger.DecodeImportedS01(evt))
                     };
-                if (previous.Stage == 8)
+                if (previous.Stage is 8 or 17)
                 {
                     var request = evt.StartsWith("budget-stop-v1:", StringComparison.Ordinal)
                         ? DevelopmentOrderOperationLedger.DecodeBudgetStop(evt).Request
@@ -5605,11 +5700,21 @@ internal static partial class PersistenceBridgeProbe
                             ? DevelopmentOrderOperationLedger.DecodeSoftStop(evt).Request
                             : DevelopmentOrderOperationLedger.DecodeReservation(evt);
                     if (liveCorrection)
-                        RequireCorrectionAssignment(claim, request);
+                        RequireCorrectionAssignment(claim, previous.Ledger, request);
                     var decision = DevelopmentOrderAdmission.Decide(claim, previous.Ledger, request,
                         [new("S02", "guest", 420), new("FINAL", "guest", 420)]);
                     OrderCheck.Require(decision.Event == evt, "ORDER_IMPORTED_S02_ADMISSION_EVENT");
-                    return previous with { Stage = decision.Ledger.Pending is null ? 8 : 9, Ledger = decision.Ledger };
+                    if (previous.Stage == 17 && decision.Ledger.Pending is not null)
+                        return previous with
+                        {
+                            Stage = 9,
+                            Ledger = decision.Ledger,
+                            FirstFormatterInput = previous.FormatterInputState,
+                            FirstFormatterModel = previous.FormatterModel,
+                            FormatterInputState = previous.Ledger,
+                            FormatterModel = null
+                        };
+                    return previous with { Stage = decision.Ledger.Pending is null ? previous.Stage : 9, Ledger = decision.Ledger };
                 }
                 if (previous.Stage == 9)
                 {
@@ -5639,6 +5744,12 @@ internal static partial class PersistenceBridgeProbe
                         Stage = decision.Ledger.Pending is null ? previous.Stage : previous.Stage + 1,
                         Ledger = decision.Ledger
                     };
+                }
+                if (previous.Stage == 11 && OrderKnownFormatterFailure.IsEvent(evt))
+                {
+                    var failed = previous.Ledger.CompleteKnownFormatterFailure(claim, OrderKnownFormatterFailure.Decode(evt));
+                    _ = DevelopmentOrderWorkflow.Select(claim, failed);
+                    return previous with { Stage = 17, Ledger = failed };
                 }
                 if (previous.Stage is 11 or 14)
                 {

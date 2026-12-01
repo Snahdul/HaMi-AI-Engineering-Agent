@@ -1,17 +1,21 @@
 using Akka.Actor;
 using Akka.Pattern;
+using System.ClientModel.Primitives;
+using System.Net;
+using System.Text.Json;
 using HaMi.Agentic.Cli.Features.Development;
 
 internal static partial class PersistenceBridgeProbe
 {
     private static IActorRef ImportFixtureActor(OrderJournalHost host, DevelopmentJobStateStore.Lease owner,
-        string root, FailedPairHandover source, OrderGitBaseline baseline)
+        string root, FailedPairHandover source, OrderGitBaseline baseline, bool formatterDiagnostics)
     {
         var claim = owner.CurrentOrder ?? throw new InvalidOperationException("Order claim missing.");
         var archive = owner.RequireArchivedOrder();
         var policy = DevelopmentOrderBudgetPolicy.Parse(System.Text.Encoding.UTF8.GetBytes(archive.BudgetPolicy));
         return host.System.ActorOf(Props.Create(() => new BridgeActor(claim, archive, archive.EffectiveLimits,
-            policy, owner, false, false, false, root, null, null, CancellationToken.None, source, baseline)), "bridge");
+            policy, owner, false, false, false, root, null, null, CancellationToken.None, source, baseline,
+            false, false, formatterDiagnostics)), "bridge");
     }
 
     private static async Task<BridgeState> AskImportAsync(OrderJournalHost host, IActorRef actor, object command)
@@ -51,10 +55,11 @@ internal static partial class PersistenceBridgeProbe
 
     internal static async Task<(string EvidenceHash, DevelopmentOrderOperationLedger Ledger)> RecordImportFixtureAsync(
         OrderJournalHost host, DevelopmentJobStateStore.Lease owner, string root, FailedPairHandover source,
-        DevelopmentOrderApproval approval, OrderGitBaseline baseline, string baselineRepository)
+        DevelopmentOrderApproval approval, OrderGitBaseline baseline, string baselineRepository, bool knownFailure = false,
+        bool abortCorrection = false)
     {
         var claim = owner.CurrentOrder ?? throw new InvalidOperationException("Order claim missing.");
-        var actor = ImportFixtureActor(host, owner, root, source, baseline);
+        var actor = ImportFixtureActor(host, owner, root, source, baseline, knownFailure);
         var empty = await AskImportAsync(host, actor, new ReadState());
         host.Guard.RequireObserved();
         OrderCheck.Require(empty.Stage == 0 && empty.Ledger == new DevelopmentOrderOperationLedger(),
@@ -78,7 +83,7 @@ internal static partial class PersistenceBridgeProbe
         RejectImport(() => started.Ledger.ImportS01(claim, proposal with { ObservedUtcTicks = started.Ledger.StartedUtcTicks - 1 }));
         RejectImport(() => started.Ledger.ImportS01(claim, proposal with
         {
-            ObservedUtcTicks = started.Ledger.StartedUtcTicks + TimeSpan.TicksPerSecond * 1200
+            ObservedUtcTicks = started.Ledger.StartedUtcTicks + TimeSpan.TicksPerSecond * approval.EffectiveLimits.Seconds
         }));
         await RejectImportAsync(() => AskImportAsync(host, actor, new Advance(evt)));
         await RejectImportAsync(() => AskImportAsync(host, actor, new ImportCalculator(new string('B', 64), now)));
@@ -89,20 +94,81 @@ internal static partial class PersistenceBridgeProbe
         await RejectImportAsync(() => AskImportAsync(host, actor, new ImportCalculator(hash, now)));
         OrderCheck.Require(await AskImportAsync(host, actor, new ReadState()) == accepted,
             "ORDER_IMPORTED_S01_DUPLICATE_STATE");
-        var model = await RecordImportedModelAsync(host, actor, owner, accepted.Ledger, source, approval, baseline);
+        var model = await RecordImportedModelAsync(host, actor, owner, accepted.Ledger, source, approval, baseline, knownFailure);
         var terminal = await RecordImportedGuestsAsync(host, actor, owner, accepted.Ledger, model, source, baseline,
-            root, baselineRepository);
+            root, baselineRepository, knownFailure, approval, abortCorrection);
         return (hash, terminal);
     }
 
     internal static async Task ReplayImportFixtureAsync(OrderJournalHost host, DevelopmentJobStateStore.Lease owner,
         string root, FailedPairHandover source, DevelopmentOrderOperationLedger expected, string evidencePath,
-        OrderGitBaseline baseline)
+        OrderGitBaseline baseline, bool knownFailure = false)
     {
         var claim = owner.CurrentOrder ?? throw new InvalidOperationException("Order claim missing.");
-        var actor = ImportFixtureActor(host, owner, root, source, baseline);
+        var actor = ImportFixtureActor(host, owner, root, source, baseline, knownFailure);
         var recovered = await AskImportAsync(host, actor, new ReadState());
         host.Guard.RequireObserved();
+        if (expected.CurrentLimits is { } limits && FailedPairImport.IsAutonomousCorrectionBudget(limits))
+        {
+            OrderCheck.Require(recovered.Ledger == expected && recovered.Ledger.FirstFormatterAttempt is not null
+                && recovered.Ledger.KnownFormatterFailure is not null, "ORDER_AUTONOMOUS_JOURNAL_REPLAY");
+            var replayed = recovered.Ledger;
+            var action = DevelopmentOrderWorkflow.Select(claim, replayed);
+            if (replayed.Pending is { } pending)
+            {
+                OrderCheck.Require(recovered.Stage == 9 && action == OrderWorkflowAction.ReconcilePending
+                    && replayed.Sequence == 3 && replayed.ReservedSeconds == 600
+                    && replayed.LatestCandidate == replayed.FirstFormatterAttempt?.Candidate,
+                    "ORDER_AUTONOMOUS_UNKNOWN_REPLAY");
+                var context = new OrderImportedModelContext(replayed.ImportedS01
+                    ?? throw new InvalidOperationException("Import missing."), source, true,
+                    new OrderFormatterCorrection(replayed.FirstFormatterAttempt?.Candidate
+                        ?? throw new InvalidOperationException("First candidate missing."), replayed.KnownFormatterFailure
+                        ?? throw new InvalidOperationException("First failure missing.")));
+                owner.RequireOrderModelDispatch(pending, imported: context);
+                RejectImport(() => owner.ConsumeOrderModelDispatch(replayed, pending, context));
+                await RejectImportAsync(() => AskImportAsync(host, actor, new AdmitFormatter(pending)));
+                await RejectImportAsync(() => AskImportAsync(host, actor, new AcceptFormatter()));
+                OrderCheck.Require(await AskImportAsync(host, actor, new ReadState()) == recovered,
+                    "ORDER_AUTONOMOUS_UNKNOWN_REPLAY_UNCHANGED");
+            }
+            else
+                OrderCheck.Require(recovered.Stage == 16 && action == OrderWorkflowAction.InspectCompletedOrder
+                    && replayed.Sequence == 5 && replayed.Models == 2 && replayed.Guests == 3
+                    && replayed.ReservedSeconds == 1440 && replayed.AcceptedOrder is not null,
+                    "ORDER_AUTONOMOUS_TERMINAL_REPLAY");
+            string receipt = host.Database + ".guest-failure-2";
+            byte[] originalReceipt = File.ReadAllBytes(receipt);
+            File.WriteAllBytes(receipt, [.. originalReceipt, 0x20]);
+            try { await RejectImportAsync(() => AskImportAsync(host, actor, new ReadState())); }
+            finally { File.WriteAllBytes(receipt, originalReceipt); }
+            OrderCheck.Require(await AskImportAsync(host, actor, new ReadState()) == recovered,
+                "ORDER_AUTONOMOUS_REPLAY_READBACK");
+            byte[] originalImport = File.ReadAllBytes(evidencePath);
+            File.WriteAllBytes(evidencePath, [.. originalImport, 0x20]);
+            await RejectImportAsync(() => AskImportAsync(host, actor, new ReadState()));
+            return;
+        }
+        if (knownFailure)
+        {
+            var known = recovered.Ledger.KnownFormatterFailure ?? throw new InvalidOperationException("Known failure missing.");
+            OrderCheck.Require(recovered.Stage == 17 && recovered.Ledger == expected
+                && DevelopmentOrderWorkflow.Select(claim, recovered.Ledger) == OrderWorkflowAction.ReviewKnownFormatterFailure,
+                "ORDER_KNOWN_FAILURE_REPLAY");
+            await RejectImportAsync(() => AskImportAsync(host, actor, new RecordFormatterFailure(known.Failure)));
+            string receipt = host.Database + ".guest-failure-2";
+            byte[] originalReceipt = File.ReadAllBytes(receipt);
+            File.WriteAllBytes(receipt, [.. originalReceipt, 0x20]);
+            try { await RejectImportAsync(() => AskImportAsync(host, actor, new ReadState())); }
+            finally { File.WriteAllBytes(receipt, originalReceipt); }
+            OrderCheck.Require(await AskImportAsync(host, actor, new ReadState()) == recovered, "ORDER_KNOWN_FAILURE_REPLAY_READBACK");
+            // Match the success fixture's final tamper check. Leave only the
+            // disposable import evidence invalid for the caller's readback.
+            byte[] originalImport = File.ReadAllBytes(evidencePath);
+            File.WriteAllBytes(evidencePath, [.. originalImport, 0x20]);
+            await RejectImportAsync(() => AskImportAsync(host, actor, new ReadState()));
+            return;
+        }
         OrderCheck.Require(recovered.Stage == 16 && recovered.Ledger == expected, "ORDER_IMPORTED_FINAL_REPLAY");
         OrderCheck.Require(DevelopmentOrderWorkflow.Select(claim, recovered.Ledger) == OrderWorkflowAction.InspectCompletedOrder
             && recovered.Ledger.Sequence == 3 && recovered.Ledger.Models == 1 && recovered.Ledger.Guests == 2
@@ -119,7 +185,7 @@ internal static partial class PersistenceBridgeProbe
 
     private static async Task<DevelopmentOrderOperationLedger> RecordImportedModelAsync(OrderJournalHost host,
         IActorRef actor, DevelopmentJobStateStore.Lease owner, DevelopmentOrderOperationLedger origin,
-        FailedPairHandover source, DevelopmentOrderApproval approval, OrderGitBaseline baseline)
+        FailedPairHandover source, DevelopmentOrderApproval approval, OrderGitBaseline baseline, bool knownFailure)
     {
         var claim = owner.CurrentOrder ?? throw new InvalidOperationException("Order claim missing.");
         var descriptor = origin.ImportedS01 ?? throw new InvalidOperationException("Import missing.");
@@ -147,7 +213,9 @@ internal static partial class PersistenceBridgeProbe
         await RejectImportAsync(() => AskImportAsync(host, actor, new AdmitFormatter(request)));
 
         int calls = 0;
-        const string generated = "namespace HaMi.Agentic.Cli.Features.Development; internal static class PairFormatter { internal static string Format(int value, int min, int max) => FormattableString.Invariant($\"{value} [{min},{max}]\"); }";
+        string generated = knownFailure
+            ? "namespace HaMi.Agentic.Cli.Features.Development; internal static class PairFormatter { internal static string Format(int value, int min, int max) => $\"{value} [{min},{max}]\"; }"
+            : "namespace HaMi.Agentic.Cli.Features.Development; internal static class PairFormatter { internal static string Format(int value, int min, int max) => FormattableString.Invariant($\"{value} [{min},{max}]\"); }";
         Task<string> Generate(string formatter, string calculator, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
@@ -196,14 +264,76 @@ internal static partial class PersistenceBridgeProbe
     private static async Task<DevelopmentOrderOperationLedger> RecordImportedGuestsAsync(OrderJournalHost host,
         IActorRef actor, DevelopmentJobStateStore.Lease owner, DevelopmentOrderOperationLedger origin,
         DevelopmentOrderOperationLedger model, FailedPairHandover source, OrderGitBaseline baseline,
-        string root, string baselineRepository)
+        string root, string baselineRepository, bool knownFailure, DevelopmentOrderApproval approval, bool abortCorrection)
     {
         var claim = owner.CurrentOrder ?? throw new InvalidOperationException("Order claim missing.");
-        var context = new OrderImportedModelContext(origin.ImportedS01 ?? throw new InvalidOperationException("Import missing."), source);
+        var context = new OrderImportedModelContext(origin.ImportedS01 ?? throw new InvalidOperationException("Import missing."),
+            source, knownFailure);
         var formatterFiles = DevelopmentOrderFormatterVerifier.PrepareImported(owner, origin, model, context, baseline);
         var formatterContext = new ImportedGuestVerificationContext(origin, model, context, baseline);
+        var diagnostic = knownFailure ? VerifyFormatterDiagnosticFixture() : null;
         var formatter = await RunFixtureGuestAsync(formatterContext, formatterFiles, "S02",
             DevelopmentOrderFormatterVerifier.ExpectedStdout);
+        bool autonomous = FailedPairImport.IsAutonomousCorrectionBudget(approval.EffectiveLimits);
+        if (knownFailure && !autonomous)
+            return formatter;
+        if (autonomous)
+        {
+            origin = formatter;
+            var correction = new OrderFormatterCorrection(origin.LatestCandidate
+                ?? throw new InvalidOperationException("First candidate missing."), origin.KnownFormatterFailure
+                ?? throw new InvalidOperationException("First failure missing."));
+            context = context with { Correction = correction };
+            const string modelId = "fixture-correction";
+            var agent = new OrderAgentIdentity("fixture-correction", "1",
+                DevelopmentJobState.Hash("fixture-correction"u8.ToArray()), "openai", modelId,
+                DevelopmentAiGenerator.ReservedConfigurationHash("S02-correction", modelId));
+            OrderAgentProfile[] catalog = [new(agent, true, ["csharp"])];
+            long now = DateTime.UtcNow.Ticks;
+            var assignment = correction.Assignment(claim, context.Descriptor, agent, now);
+            var request = origin.Propose(claim.JobId, "S02", "model", 90, now,
+                OrderOperationAgentBinding.FromAssignment(assignment));
+            var decision = DevelopmentOrderAdmission.Decide(claim, origin, request,
+                ImportedPairVerification.RequiredAfter("S02", "model"));
+            var pending = await AskImportAsync(host, actor, new AdmitFormatter(request));
+            DevelopmentOrderAdmission.RequireAcknowledged(claim, decision, pending.Ledger);
+            await RejectImportAsync(() => AskImportAsync(host, actor, new AdmitFormatter(request)));
+            if (abortCorrection)
+            {
+                using var handler = new CorrectionAbortTransport();
+                using var http = new HttpClient(handler);
+                using var client = DevelopmentAiGenerator.CreateReservedClient("offline-fixture-key", new HttpClientPipelineTransport(http));
+                bool aborted = false;
+                try
+                {
+                    _ = await DevelopmentOrderModelDispatch.RunImportedS02CorrectionCoreAsync(owner, pending.Ledger,
+                        request, approval, assignment, catalog, context, baseline.Formatter,
+                        new DevelopmentAiGenerator(client, modelId));
+                }
+                catch (System.ClientModel.ClientResultException ex) when (ex.Status == 429) { aborted = true; }
+                OrderCheck.Require(aborted && handler.Calls == 1 && await AskImportAsync(host, actor, new ReadState()) == pending,
+                    "ORDER_AUTONOMOUS_ABORT_PENDING");
+                owner.RequireOrderModelDispatch(request, imported: context);
+                RejectImport(() => owner.ConsumeOrderModelDispatch(pending.Ledger, request, context));
+                return pending.Ledger;
+            }
+            const string correctedSource = "namespace HaMi.Agentic.Cli.Features.Development; internal static class PairFormatter { internal static string Format(int value, int min, int max) => FormattableString.Invariant($\"{value} [{min},{max}]\"); }";
+            using var fake = new DevelopmentAiGenerator.ScriptedChatClient(JsonSerializer.Serialize(new { source = correctedSource }));
+            var result = await DevelopmentOrderModelDispatch.RunImportedS02CorrectionCoreAsync(owner, pending.Ledger,
+                request, approval, assignment, catalog, context, baseline.Formatter,
+                new DevelopmentAiGenerator(fake, modelId, requireNativeResponse: false));
+            var candidate = result.Candidate ?? throw new InvalidOperationException("Correction candidate missing.");
+            OrderCheck.Require(fake.Calls == 1 && candidate.ArtifactHash != correction.FailedCandidate.ArtifactHash,
+                "ORDER_AUTONOMOUS_CORRECTED_SOURCE");
+            var checkpointed = await AskImportAsync(host, actor, new RecordFormatter(DevelopmentOrderOperationLedger.EncodeCandidate(candidate)));
+            OrderCheck.Require(checkpointed.Ledger == pending.Ledger.Checkpoint(claim, candidate), "ORDER_AUTONOMOUS_CHECKPOINT");
+            var completedModel = await AskImportAsync(host, actor, new RecordFormatter(DevelopmentOrderOperationLedger.EncodeCompletion(result.Completion)));
+            OrderCheck.Require(completedModel.Ledger == checkpointed.Ledger.Complete(result.Completion), "ORDER_AUTONOMOUS_MODEL_ACK");
+            model = completedModel.Ledger;
+            formatterFiles = DevelopmentOrderFormatterVerifier.PrepareImported(owner, origin, model, context, baseline);
+            formatterContext = new ImportedGuestVerificationContext(origin, model, context, baseline);
+            formatter = await RunFixtureGuestAsync(formatterContext, formatterFiles, "S02", DevelopmentOrderFormatterVerifier.ExpectedStdout);
+        }
         await RejectImportAsync(() => AskImportAsync(host, actor, new AcceptOrder()));
         var accepted = await AskImportAsync(host, actor, new AcceptFormatter());
         OrderCheck.Require(accepted.Stage == 13 && accepted.Ledger.AcceptedImportedPair is not null
@@ -247,8 +377,10 @@ internal static partial class PersistenceBridgeProbe
             DevelopmentOrderAdmission.RequireAcknowledged(claim, expected, pending.Ledger);
             OrderCheck.Require(pending.Ledger.Pending == request, "ORDER_IMPORTED_GUEST_ACK");
             await RejectImportAsync(() => AskImportAsync(host, actor, step == "S02" ? (object)new AcceptFormatter() : new AcceptOrder()));
-            string stage = Path.Combine(root, "imported-" + step + "-stage");
-            string results = Path.Combine(root, "imported-" + step + "-results");
+            bool failThisGuest = knownFailure && step == "S02" && before.Sequence == 1;
+            string suffix = step + "-" + pending.Ledger.Sequence.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            string stage = Path.Combine(root, "imported-" + suffix + "-stage");
+            string results = Path.Combine(root, "imported-" + suffix + "-results");
             Directory.CreateDirectory(stage);
             Directory.CreateDirectory(results);
             foreach (var file in files)
@@ -295,7 +427,9 @@ internal static partial class PersistenceBridgeProbe
                         else if (args.Contains("run", StringComparer.Ordinal))
                         {
                             executions++;
-                            response = new(0, expectedStdout + "\n", "");
+                            response = failThisGuest
+                                ? diagnostic ?? throw new InvalidOperationException("Diagnostic fixture missing.")
+                                : new(0, expectedStdout + "\n", "");
                         }
                         break;
                 }
@@ -321,9 +455,59 @@ internal static partial class PersistenceBridgeProbe
             }
 
             var result = await Run();
-            var outcome = ReservedGuestResults.RequireSuccess(result);
             OrderCheck.Require(created && removed && executions == 1, "ORDER_IMPORTED_FIXTURE_TRANSPORT");
             RejectImport(() => owner.ConsumeOrderGuestDispatch(pending.Ledger, request));
+            if (failThisGuest)
+            {
+                var failure = result is GuestRunFailed failed ? failed.Failure
+                    : throw new InvalidOperationException("Expected known failure.");
+                var candidate = pending.Ledger.LatestCandidate ?? throw new InvalidOperationException("Candidate missing.");
+                var known = OrderKnownFormatterFailure.FromProtected(owner, candidate, failure);
+                OrderCheck.Require(failure.Kind == GuestFailureKind.ExecutionNonzero && known.ExitCode == 1
+                    && known.Version == 2 && known.Diagnostic == OrderFormatterDiagnostic.CultureMinus
+                    && known.Feedback == OrderFormatterDiagnostic.CultureFeedback
+                    && DevelopmentOrderWorkflow.Select(claim, pending.Ledger) == OrderWorkflowAction.ReconcilePending
+                    && !known.Encode().Contains("synthetic private diagnostic", StringComparison.Ordinal), "ORDER_KNOWN_FAILURE_FIXTURE");
+                RejectImport(() => pending.Ledger.CompleteKnownFormatterFailure(claim, known with { Diagnostic = "untrusted" }));
+                RejectImport(() => pending.Ledger.CompleteKnownFormatterFailure(claim, known with { Version = 1 }));
+                byte[] protectedReport = owner.RequireOrderGuestFailure(failure);
+                var options = new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web)
+                { WriteIndented = true };
+                var report = System.Text.Json.JsonSerializer.Deserialize<DevelopmentSandboxRunner.SandboxRunReport>(protectedReport, options)
+                    ?? throw new InvalidOperationException("Diagnostic report missing.");
+                foreach (var invalid in new[]
+                {
+                    report with { FormatterDiagnostic = "untrusted" },
+                    report with { SchemaVersion = 5 },
+                    report with { TimedOut = true },
+                    report with { SandboxRemovalSucceeded = false }
+                })
+                    OrderCheck.Require(DevelopmentOrderGuestReconciliation.ClassifyFailure(request,
+                        System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(invalid, options)) == GuestFailureKind.Unconfirmed,
+                        "ORDER_FORMATTER_DIAGNOSTIC_REPORT_REJECT");
+                RejectImport(() => pending.Ledger.CompleteKnownFormatterFailure(claim, known with { CandidateHash = new string('0', 64) }));
+                RejectImport(() => pending.Ledger.CompleteKnownFormatterFailure(claim, known with { Feedback = "untrusted" }));
+                await RejectImportAsync(() => AskImportAsync(host, actor, new RecordFormatterFailure(failure with { ReportHash = new string('0', 64) })));
+                var knownState = await AskImportAsync(host, actor, new RecordFormatterFailure(failure));
+                var ledger = knownState.Ledger;
+                OrderCheck.Require(knownState.Stage == 17 && ledger == pending.Ledger.CompleteKnownFormatterFailure(claim, known)
+                    && ledger.Pending is null && ledger.LastOutcome == "failed" && ledger.KnownFormatterFailure == known
+                    && ledger.ReservedSeconds == 510 && ledger.FinalReserveSeconds == 420
+                    && ledger.ImportedS01 == origin.ImportedS01 && ledger.LatestCandidate == candidate
+                    && ledger.AcceptedImportedPair is null && ledger.AcceptedOrder is null && ledger.FinalGuests == 0
+                    && DevelopmentOrderWorkflow.Select(claim, ledger) == (FailedPairImport.IsAutonomousCorrectionBudget(approval.EffectiveLimits)
+                        ? OrderWorkflowAction.CorrectFormatter : OrderWorkflowAction.ReviewKnownFormatterFailure),
+                    "ORDER_KNOWN_FAILURE_ACK");
+                RejectImport(() => ledger.CompleteKnownFormatterFailure(claim, known));
+                var limits = ledger.CurrentLimits ?? throw new InvalidOperationException("Budget missing.");
+                RejectImport(() => ledger.Reserve(claim.JobId, limits, request with { OperationId = claim.JobId + ":3" }));
+                await RejectImportAsync(() => AskImportAsync(host, actor, new RecordFormatterFailure(failure)));
+                await RejectImportAsync(() => AskImportAsync(host, actor, new AcceptFormatter()));
+                await RejectImportAsync(() => AskImportAsync(host, actor, new AcceptOrder()));
+                Console.WriteLine("PASS: known S02 failure acknowledged; redacted feedback, candidate and report bound; no retry or acceptance.");
+                return ledger;
+            }
+            var outcome = ReservedGuestResults.RequireSuccess(result);
             await RejectImportAsync(() => AskImportAsync(host, actor, step == "S02"
                 ? (object)new RecordFormatterGuest(outcome with { ReportHash = new string('0', 64) })
                 : new RecordIntegrationGuest(outcome with { ReportHash = new string('0', 64) })));
@@ -332,6 +516,48 @@ internal static partial class PersistenceBridgeProbe
             OrderCheck.Require(done.Ledger == pending.Ledger.CompleteGuest(outcome), "ORDER_IMPORTED_GUEST_COMPLETION_ACK");
             return done.Ledger;
         }
+    }
+
+    private sealed class CorrectionAbortTransport : HttpMessageHandler
+    {
+        internal int Calls { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Calls++;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.TooManyRequests)
+            {
+                Content = new StringContent("{\"error\":{\"message\":\"offline fixture rejection\",\"type\":\"fixture_error\"}}",
+                    System.Text.Encoding.UTF8, "application/json")
+            });
+        }
+    }
+
+    private static DevelopmentSandboxRunner.SandboxProcess VerifyFormatterDiagnosticFixture()
+    {
+        static DevelopmentSandboxRunner.SandboxProcess Execute(Func<int, int, int, string> format)
+        {
+            using var output = new StringWriter(System.Globalization.CultureInfo.InvariantCulture);
+            using var error = new StringWriter(System.Globalization.CultureInfo.InvariantCulture);
+            int code = HaMi.Agentic.Verification.PairFormatterDiagnostic.Verify(format, output, error);
+            return new(code, output.ToString(), error.ToString());
+        }
+
+        var failed = Execute((value, min, max) => $"{value} [{min},{max}]");
+        var passed = Execute((value, min, max) => FormattableString.Invariant($"{value} [{min},{max}]"));
+        var arbitrary = Execute((_, _, _) => "synthetic private diagnostic");
+        OrderCheck.Require(OrderFormatterDiagnostic.Observe(failed.ExitCode, failed.Output, failed.Error)
+            == OrderFormatterDiagnostic.CultureMinus && passed.ExitCode == 0
+            && DevelopmentOrderFormatterVerifier.MatchesOutput(passed.Output, passed.Error)
+            && arbitrary.ExitCode == 1 && arbitrary.Error.Length == 0
+            && OrderFormatterDiagnostic.Observe(arbitrary.ExitCode, arbitrary.Output, arbitrary.Error) is null
+            && OrderFormatterDiagnostic.Observe(0, failed.Output, failed.Error) is null
+            && OrderFormatterDiagnostic.Observe(1, "unexpected", failed.Error) is null
+            && OrderFormatterDiagnostic.Observe(1, "", failed.Error + "synthetic private diagnostic") is null,
+            "ORDER_FORMATTER_DIAGNOSTIC_FIXTURE");
+        Console.WriteLine("PASS: actual trusted formatter delegates, invariant success, culture mismatch diagnosis and redaction.");
+        return failed;
     }
 
     private static void RequireImportedState(DevelopmentOrderClaim claim, DevelopmentOrderOperationLedger ledger)

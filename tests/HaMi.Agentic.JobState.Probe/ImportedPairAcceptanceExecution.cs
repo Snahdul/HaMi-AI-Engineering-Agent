@@ -6,11 +6,24 @@ using HaMi.Agentic.Cli.Runtime;
 
 internal static partial class PersistenceBridgeProbe
 {
-    private static OrderAssignment CorrectionAssignment(DevelopmentOrderClaim claim, long now)
+    private static OrderAssignment CorrectionAssignment(DevelopmentOrderClaim claim,
+        DevelopmentOrderOperationLedger before, long now)
     {
-        OrderCheck.Require(claim.Binding.IssueNumber == FailedPairImport.CorrectionIssue
+        bool autonomous = FailedPairImport.IsAutonomousLiveBinding(claim.Binding);
+        OrderCheck.Require(autonomous || claim.Binding.IssueNumber == FailedPairImport.CorrectionIssue
             && claim.Binding.IssueId == FailedPairImport.CorrectionIssueId
             && claim.Binding.OrderHash == FailedPairImport.CorrectionPlanHash, "ORDER_CORRECTION_ASSIGNMENT");
+        if (autonomous && before.KnownFormatterFailure is { } known)
+        {
+            var imported = before.ImportedS01 ?? throw new InvalidOperationException("Import missing.");
+            var correction = new OrderFormatterCorrection(before.LatestCandidate
+                ?? throw new InvalidOperationException("First candidate missing."), known);
+            string correctionModel = PairAcceptanceProfile.Model;
+            var correctionAgent = new OrderAgentIdentity("pair-correction-S02-repair", "1",
+                DevelopmentJobState.Hash(System.Text.Encoding.UTF8.GetBytes(claim.Binding.OrderHash)),
+                "openai", correctionModel, DevelopmentAiGenerator.ReservedConfigurationHash("S02-correction", correctionModel));
+            return correction.Assignment(claim, imported, correctionAgent, now);
+        }
         const string model = PairAcceptanceProfile.Model;
         var agent = new OrderAgentIdentity("pair-correction-S02", "1",
             DevelopmentJobState.Hash(System.Text.Encoding.UTF8.GetBytes(claim.Binding.OrderHash)),
@@ -19,31 +32,36 @@ internal static partial class PersistenceBridgeProbe
             agent, "Reviewed imported pair formatter assignment.", new DateTimeOffset(now, TimeSpan.Zero));
     }
 
-    private static void RequireCorrectionAssignment(DevelopmentOrderClaim claim, OrderOperationReservation request)
+    private static void RequireCorrectionAssignment(DevelopmentOrderClaim claim,
+        DevelopmentOrderOperationLedger before, OrderOperationReservation request)
     {
         OrderCheck.Require(request is { Step: "S02", Kind: "model" }, "ORDER_CORRECTION_ASSIGNMENT");
         (request.Assignment ?? throw new InvalidOperationException("Correction assignment missing."))
-            .RequireAssignment(CorrectionAssignment(claim, request.ObservedUtcTicks));
+            .RequireAssignment(CorrectionAssignment(claim, before, request.ObservedUtcTicks));
     }
 
     // Explicit, owner-approved correction order only. The operator supplies
     // the pinned reviewed issue and plan digest; no discovery or write access.
     internal static async Task<int> RunImportedAcceptanceAsync(string[] args)
     {
-        bool first = args[0] == "pair-correction-start";
-        OrderCheck.Require(first || args[0] == "pair-correction-resume", "ORDER_CORRECTION_COMMAND");
+        bool autonomous = args[0] is "autonomous-correction-start" or "autonomous-correction-resume";
+        bool first = args[0] is "pair-correction-start" or "autonomous-correction-start";
+        OrderCheck.Require(first || args[0] is "pair-correction-resume" or "autonomous-correction-resume",
+            "ORDER_CORRECTION_COMMAND");
         string hostRepo = Path.GetFullPath(args[1]);
         string baselineRepo = Path.GetFullPath(args[2]);
         string hostCommit = args[3];
         int issue = int.Parse(args[4], NumberStyles.None, CultureInfo.InvariantCulture);
         string planHash = args[5];
-        OrderCheck.Require(issue == FailedPairImport.CorrectionIssue && planHash == FailedPairImport.CorrectionPlanHash,
-            "ORDER_CORRECTION_IDENTITY");
+        int expectedIssue = autonomous ? FailedPairImport.AutonomousLiveIssue : FailedPairImport.CorrectionIssue;
+        long expectedIssueId = autonomous ? FailedPairImport.AutonomousLiveIssueId : FailedPairImport.CorrectionIssueId;
+        string expectedPlan = autonomous ? FailedPairImport.AutonomousLivePlanHash : FailedPairImport.CorrectionPlanHash;
+        OrderCheck.Require(issue == expectedIssue && planHash == expectedPlan, "ORDER_CORRECTION_IDENTITY");
         string jobId = first ? Guid.NewGuid().ToString("N") : args[6];
         OrderCheck.Require(jobId.Length == 32 && Guid.TryParseExact(jobId, "N", out _)
             && jobId == jobId.ToLowerInvariant(), "ORDER_CORRECTION_JOB");
         await PairAcceptanceEntry.RequireHostAsync(hostRepo, hostCommit);
-        var policy = FailedPairImport.ReviewedPolicy();
+        var policy = autonomous ? FailedPairImport.ReviewedAutonomousPolicy() : FailedPairImport.ReviewedPolicy();
         using var gateway = new GitHubIssueGateway();
         var profile = new OrderReviewedProfile(GitHubIssueGateway.Repository, 55017501, "Snahdul",
             FailedPairImport.BaselineCommit,
@@ -60,7 +78,7 @@ internal static partial class PersistenceBridgeProbe
             var approval = DevelopmentOrderApproval.Observe(observed, profile, policy);
             var markers = observed.Comments.Where(c => c.AuthorId == profile.OwnerId && c.AuthorLogin == profile.OwnerLogin
                 && c.Body.Contains("HaMi-Acceptance-Host", StringComparison.Ordinal)).ToArray();
-            OrderCheck.Require(approval.Binding.IssueNumber == issue && approval.Binding.IssueId == FailedPairImport.CorrectionIssueId
+            OrderCheck.Require(approval.Binding.IssueNumber == issue && approval.Binding.IssueId == expectedIssueId
                 && approval.Binding.Revision == 1
                 && approval.Binding.OrderHash == planHash && approval.Order.ImportsAcceptedCalculator
                 && approval.EffectiveLimits == policy.Defaults
@@ -104,7 +122,7 @@ internal static partial class PersistenceBridgeProbe
         {
             var actor = host.System.ActorOf(Props.Create(() => new BridgeActor(claim, archive, archive.EffectiveLimits,
                 policy, owner, false, false, false, root, null, baselineRepo, CancellationToken.None, source,
-                initialBaseline, true)), "bridge");
+                initialBaseline, true, false, autonomous)), "bridge");
             async Task<BridgeState> AskAsync(object command)
             {
                 Task<BridgeState> pending = actor.Ask<BridgeState>(command, Deadline, CancellationToken.None);
@@ -147,10 +165,13 @@ internal static partial class PersistenceBridgeProbe
 
             async Task<ImportedGuestVerificationContext> GuestContextAsync(string step)
             {
-                var context = new OrderImportedModelContext(current.Ledger.ImportedS01
-                    ?? throw new InvalidOperationException("Import missing."), source);
-                var baseline = await DevelopmentWorktreeGuard.ObserveOrderBaselineAsync(baselineRepo, claim.Binding);
                 var origin = View(current.FormatterInputState);
+                var context = new OrderImportedModelContext(current.Ledger.ImportedS01
+                    ?? throw new InvalidOperationException("Import missing."), source, autonomous,
+                    origin.KnownFormatterFailure is { } failure
+                        ? new OrderFormatterCorrection(origin.LatestCandidate
+                            ?? throw new InvalidOperationException("First candidate missing."), failure) : null);
+                var baseline = await DevelopmentWorktreeGuard.ObserveOrderBaselineAsync(baselineRepo, claim.Binding);
                 var model = View(current.FormatterModel);
                 if (step == "S02")
                     return new(origin, model, context, baseline);
@@ -165,7 +186,10 @@ internal static partial class PersistenceBridgeProbe
                 await CurrentAuthorityAsync();
                 var context = await GuestContextAsync(step);
                 var files = context.Prepare(owner, step);
-                string stage = Path.Combine(root, step == "S02" ? "formatter-verification" : "final-verification");
+                string stageName = step == "S02" ? "formatter-verification" : "final-verification";
+                if (autonomous)
+                    stageName += "-" + (current.Ledger.Sequence + 1).ToString(CultureInfo.InvariantCulture);
+                string stage = Path.Combine(root, stageName);
                 OrderCheck.Require(!Directory.Exists(stage) && !File.Exists(stage)
                     && new DirectoryInfo(stage).LinkTarget is null, "ORDER_CORRECTION_STAGE_EXISTS");
                 Directory.CreateDirectory(stage);
@@ -186,7 +210,19 @@ internal static partial class PersistenceBridgeProbe
                         Console.WriteLine(FormattableString.Invariant($"CORRECTION_GUEST_PHASE: {phase}; {sandbox}; elapsedMs={elapsed}; exit={exit}")),
                     CancellationToken.None);
                 if (result is GuestRunFailed failed)
+                {
                     Console.WriteLine($"CORRECTION_GUEST_FAILED: step={step}; kind={failed.Failure.Kind}; report={failed.Failure.ReportHash}");
+                    if (step == "S02")
+                    {
+                        var candidate = current.Ledger.LatestCandidate ?? throw new InvalidOperationException("Candidate missing.");
+                        var known = OrderKnownFormatterFailure.FromProtected(owner, candidate, failed.Failure);
+                        var expectedFailure = current.Ledger.CompleteKnownFormatterFailure(claim, known);
+                        current = await AskAsync(new RecordFormatterFailure(failed.Failure));
+                        OrderCheck.Require(current.Ledger == expectedFailure, "ORDER_KNOWN_FAILURE_ACK");
+                        Console.WriteLine("CORRECTION_KNOWN_FAILURE: " + known.Feedback);
+                        return;
+                    }
+                }
                 var guest = ReservedGuestResults.RequireSuccess(result);
                 var expected = current.Ledger.CompleteGuest(guest);
                 current = await AskAsync(step == "S02" ? (object)new RecordFormatterGuest(guest) : new RecordIntegrationGuest(guest));
@@ -207,12 +243,18 @@ internal static partial class PersistenceBridgeProbe
                         Console.WriteLine($"CORRECTION_IMPORTED_S01: job={jobId}; evidence={hash}; charged=0");
                         break;
                     case OrderWorkflowAction.GenerateFormatter:
+                    case OrderWorkflowAction.CorrectFormatter:
                         {
                             var approval = await CurrentAuthorityAsync();
+                            bool repairing = action == OrderWorkflowAction.CorrectFormatter;
+                            var correction = repairing ? new OrderFormatterCorrection(current.Ledger.LatestCandidate
+                                ?? throw new InvalidOperationException("First candidate missing."), current.Ledger.KnownFormatterFailure
+                                ?? throw new InvalidOperationException("First failure missing.")) : null;
+                            OrderCheck.Require(!repairing || autonomous, "ORDER_CORRECTION_PROFILE");
                             var context = new OrderImportedModelContext(current.Ledger.ImportedS01
-                                ?? throw new InvalidOperationException("Import missing."), source);
+                                ?? throw new InvalidOperationException("Import missing."), source, autonomous, correction);
                             long now = DateTime.UtcNow.Ticks;
-                            var assignment = CorrectionAssignment(claim, now);
+                            var assignment = CorrectionAssignment(claim, current.Ledger, now);
                             OrderAgentProfile[] catalog = [new(assignment.Agent, true, ["csharp"])];
                             DevelopmentOrderHandover.ValidateAssignment(approval, Guid.ParseExact(jobId, "N"), assignment, catalog);
                             var request = current.Ledger.Propose(jobId, "S02", "model", 90, now,
@@ -220,8 +262,11 @@ internal static partial class PersistenceBridgeProbe
                             await AdmitAsync(request, new AdmitFormatter(request));
                             await CurrentAuthorityAsync();
                             var baseline = await DevelopmentWorktreeGuard.ObserveOrderBaselineAsync(baselineRepo, claim.Binding);
-                            var generated = await DevelopmentOrderModelDispatch.RunImportedS02Async(owner, current.Ledger, request,
-                                approval, assignment, catalog, context, baseline.Formatter, apiKey, CancellationToken.None);
+                            var generated = repairing
+                                ? await DevelopmentOrderModelDispatch.RunImportedS02CorrectionAsync(owner, current.Ledger, request,
+                                    approval, assignment, catalog, context, baseline.Formatter, apiKey, CancellationToken.None)
+                                : await DevelopmentOrderModelDispatch.RunImportedS02Async(owner, current.Ledger, request,
+                                    approval, assignment, catalog, context, baseline.Formatter, apiKey, CancellationToken.None);
                             if (generated.Candidate is { } candidate)
                                 current = await AskAsync(new RecordFormatter(DevelopmentOrderOperationLedger.EncodeCandidate(candidate)));
                             current = await AskAsync(new RecordFormatter(DevelopmentOrderOperationLedger.EncodeCompletion(generated.Completion)));
@@ -247,6 +292,8 @@ internal static partial class PersistenceBridgeProbe
                             $"CORRECTION_TERMINAL: job={jobId}; sequence={current.Ledger.Sequence}; models={current.Ledger.Models}; guests={current.Ledger.Guests}; charged={current.Ledger.ReservedSeconds}; historicalCharged={source.Disposition.ReservedSeconds}"));
                         return 0;
                     default:
+                        Console.WriteLine(FormattableString.Invariant(
+                            $"CORRECTION_STOPPED: job={jobId}; action={action}; sequence={current.Ledger.Sequence}; models={current.Ledger.Models}; guests={current.Ledger.Guests}; charged={current.Ledger.ReservedSeconds}"));
                         throw new InvalidOperationException("Correction stopped: " + action);
                 }
             }

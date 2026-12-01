@@ -99,6 +99,8 @@ internal static class DevelopmentOrderModelDispatch
     {
         cancellationToken.ThrowIfCancellationRequested();
         var claim = owner.CurrentOrder ?? throw new InvalidOperationException("Order claim missing.");
+        OrderCheck.Require(imported.Correction is null && reservation.OperationId == claim.JobId + ":1",
+            "ORDER_CORRECTION_MODEL_FIRST_ATTEMPT");
         OrderCheck.Require(acknowledged.ImportedS01 == imported.Descriptor && acknowledged.AcceptedS01 is null
             && assignment.StepId == "S02" && assignment.Agent.Provider == "openai"
             && assignment.Agent.ConfigurationHash == DevelopmentAiGenerator.ReservedConfigurationHash("S02", assignment.Agent.Model),
@@ -110,6 +112,44 @@ internal static class DevelopmentOrderModelDispatch
         return RunCoreAsync(owner, acknowledged, reservation, approval, assignment, catalog,
             formatterBaseline.ToArray(), (source, token) => generate(source, calculatorText, token),
             null, inputHash, cancellationToken, imported);
+    }
+
+    // Same deadline, once-only receipt, source extraction and evidence write
+    // as the original model operation. Unknown provider effects propagate.
+    internal static async Task<OrderModelDispatchResult> RunImportedS02CorrectionAsync(
+        DevelopmentJobStateStore.Lease owner, DevelopmentOrderOperationLedger acknowledged,
+        OrderOperationReservation reservation, DevelopmentOrderApproval approval,
+        OrderAssignment assignment, IReadOnlyList<OrderAgentProfile> catalog, OrderImportedModelContext imported,
+        byte[] formatterBaseline, string apiKey, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        using var client = DevelopmentAiGenerator.CreateReservedClient(apiKey);
+        var generator = new DevelopmentAiGenerator(client, assignment.Agent.Model);
+        return await RunImportedS02CorrectionCoreAsync(owner, acknowledged, reservation, approval, assignment,
+            catalog, imported, formatterBaseline, generator, cancellationToken);
+    }
+
+    internal static Task<OrderModelDispatchResult> RunImportedS02CorrectionCoreAsync(
+        DevelopmentJobStateStore.Lease owner, DevelopmentOrderOperationLedger acknowledged,
+        OrderOperationReservation reservation, DevelopmentOrderApproval approval,
+        OrderAssignment assignment, IReadOnlyList<OrderAgentProfile> catalog, OrderImportedModelContext imported,
+        byte[] formatterBaseline, DevelopmentAiGenerator generator, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var claim = owner.CurrentOrder ?? throw new InvalidOperationException("Order claim missing.");
+        var correction = imported.Correction ?? throw new InvalidOperationException("ORDER_CORRECTION_MODEL_INPUT");
+        OrderFormatterCorrection.RequirePending(claim, acknowledged, imported, reservation);
+        OrderFormatterCorrection.RequireProtectedReservation(owner, claim, imported, reservation);
+        OrderCheck.Require(assignment == correction.Assignment(claim, imported.Descriptor, assignment.Agent,
+            reservation.ObservedUtcTicks) && generator.ModelId == assignment.Agent.Model,
+            "ORDER_CORRECTION_MODEL_ASSIGNMENT");
+        imported.Descriptor.RequireEvidence(owner, imported.Source);
+        string calculator = DecodeSource(owner.RequireImportedCalculator(imported.Descriptor.EvidenceHash, imported.Source).Calculator);
+        string failed = DecodeSource(owner.RequireOrderCandidate(correction.FailedCandidate));
+        string inputHash = OrderCandidateCheckpoint.FormatterInputHash(claim, imported.Descriptor);
+        return RunCoreAsync(owner, acknowledged, reservation, approval, assignment, catalog,
+            formatterBaseline.ToArray(), (source, token) => generator.GenerateS02CorrectionAsync(source, calculator,
+                failed, correction.KnownFailure.Feedback, token), null, inputHash, cancellationToken, imported);
     }
 
     internal static Task<OrderModelDispatchResult> RunAsync(

@@ -16,7 +16,9 @@ internal enum OrderWorkflowAction
     AcceptOrder,
     InspectCompletedOrder,
     ReviewRejectedModel,
-    ImportCalculator
+    ImportCalculator,
+    ReviewKnownFormatterFailure,
+    CorrectFormatter
 }
 
 // The replayed journal is the only workflow authority. This bounded pair
@@ -33,7 +35,8 @@ internal static class DevelopmentOrderWorkflow
             && ledger.S01Models >= 0 && ledger.S01Guests >= 0 && ledger.S02Models >= 0
             && ledger.S02Guests >= 0 && ledger.FinalGuests is >= 0 and <= 1
             && ledger.Sequence == ledger.Models + ledger.Guests, "ORDER_WORKFLOW_BINDING");
-        if (ledger.CurrentLimits is { } limits && FailedPairImport.IsCorrectionBudget(limits))
+        if (ledger.CurrentLimits is { } limits && (FailedPairImport.IsCorrectionBudget(limits)
+            || FailedPairImport.IsAutonomousCorrectionBudget(limits)))
             return ImportedPairVerification.Select(claim, ledger, limits);
         OrderCheck.Require(ledger.CurrentLimits is { S01Models: > 0, S01Guests: > 0 } && ledger.ImportedS01 is null,
             "ORDER_IMPORTED_PREDECESSOR_NOT_ENABLED");

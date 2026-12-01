@@ -82,7 +82,7 @@ internal static class DevelopmentJobStateRoot
             && jobId.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f'), "ACCEPTANCE_WORKSPACE_IDENTITY");
         string parent = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         OrderCheck.Require(Path.IsPathFullyQualified(parent) && Directory.Exists(parent), "ACCEPTANCE_WORKSPACE_PARENT");
-        OrderCheck.Require(issue is 73 or 74 or FailedPairImport.CorrectionIssue, "ACCEPTANCE_WORKSPACE_ISSUE");
+        OrderCheck.Require(issue is 73 or 74 or FailedPairImport.CorrectionIssue or FailedPairImport.AutonomousLiveIssue, "ACCEPTANCE_WORKSPACE_ISSUE");
         string root = Path.Combine(parent, "HaMiPairAcceptance" + issue.ToString(CultureInfo.InvariantCulture) + "-" + jobId);
         using WindowsIdentity identity = WindowsIdentity.GetCurrent();
         SecurityIdentifier user = identity.User ?? throw new InvalidOperationException("Recovery account SID missing.");

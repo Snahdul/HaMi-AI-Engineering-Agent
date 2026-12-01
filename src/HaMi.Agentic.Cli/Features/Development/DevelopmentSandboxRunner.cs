@@ -63,7 +63,9 @@ internal static class DevelopmentSandboxRunner
         [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
         string? SnapshotHash = null,
         [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
-        string? VerifiedBy = null);
+        string? VerifiedBy = null,
+        [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        string? FormatterDiagnostic = null);
 
     private sealed record SandboxRunResult(int ExitCode, byte[]? ReportBytes);
 
@@ -203,7 +205,7 @@ internal static class DevelopmentSandboxRunner
         owner.ConsumeOrderGuestDispatch(acknowledged, reservation);
         SandboxRunResult result = await RunCoreAsync(repo, source, "Demo.csproj", "run", resultsDirectory, phaseObserver, reservation,
             (limit, token, arguments) => transport(limit, token, arguments, safety), deadline, safety,
-            verifier: verifier);
+            verifier: verifier, formatterDiagnostics: imported?.Import.UseFormatterDiagnostic == true && reservation.Step == "S02");
         // Only live runner bytes are eligible, never a raw report reopened
         // from the diagnostic directory after return or process recovery.
         byte[] bytes = result.ReportBytes ?? throw new InvalidOperationException("ORDER_GUEST_CAPTURE_MISSING");
@@ -268,8 +270,10 @@ internal static class DevelopmentSandboxRunner
         Action<string, string, long, int>? phaseObserver, OrderOperationReservation? reservation,
         Func<TimeSpan, CancellationToken, string[], Task<SandboxProcess>> transport,
         DevelopmentOrderDispatchDeadline? deadline = null, DevelopmentOrderSafetyWindow? safety = null,
-        string? verifier = null)
+        string? verifier = null, bool formatterDiagnostics = false)
     {
+        OrderCheck.Require(!formatterDiagnostics || verifier == DevelopmentOrderFormatterVerifier.Id,
+            "ORDER_FORMATTER_DIAGNOSTIC_MODE");
         OrderCheck.Require((reservation is null) == (safety is null), "ORDER_SAFETY_WINDOW_REQUIRED");
         OrderCheck.Require(verifier is null || mode == "run" && project == "Demo.csproj"
             && (verifier == DevelopmentOrderCalculatorVerifier.Id && reservation is { Step: "S01", Kind: "guest" }
@@ -321,6 +325,7 @@ internal static class DevelopmentSandboxRunner
 
         string? verifiedSnapshotHash = null;
         string? verifiedBy = null;
+        string? formatterDiagnostic = null;
         string[]? expectedGuestRecords = null;
         bool createAttempted = false;
         bool createConfirmed = false;
@@ -497,6 +502,8 @@ internal static class DevelopmentSandboxRunner
                     executionMs = watch.ElapsedMilliseconds;
                 }
                 execution = checkedCode.ExitCode;
+                if (formatterDiagnostics)
+                    formatterDiagnostic = OrderFormatterDiagnostic.Observe(execution, checkedCode.Output, checkedCode.Error);
                 if (verifier is not null && execution == 0)
                 {
                     bool matches = verifier switch
@@ -594,9 +601,10 @@ internal static class DevelopmentSandboxRunner
                 sandboxRemovalSucceeded ? 0 : 1);
         }
 
-        var report = new SandboxRunReport(reservation is null ? 1 : verifier is null ? 4 : 5, id, guestProject, mode, restore, build,
-            execution, timedOut, createMs, copyMs, restoreMs, buildMs, executionMs, cleanupMs, lifecycle.ElapsedMilliseconds,
-            sandboxRemovalSucceeded, error, verifiedSnapshotHash, verifiedBy);
+        var report = new SandboxRunReport(reservation is null ? 1 : verifier is null ? 4 : formatterDiagnostic is null ? 5 : 6,
+            id, guestProject, mode, restore, build, execution, timedOut, createMs, copyMs, restoreMs, buildMs,
+            executionMs, cleanupMs, lifecycle.ElapsedMilliseconds, sandboxRemovalSucceeded, error,
+            verifiedSnapshotHash, verifiedBy, formatterDiagnostic);
         string reportPath = Path.Combine(reportDir, "report.json");
         var options = new JsonSerializerOptions(JsonSerializerDefaults.Web) { WriteIndented = true };
         byte[]? reportBytes = null;
