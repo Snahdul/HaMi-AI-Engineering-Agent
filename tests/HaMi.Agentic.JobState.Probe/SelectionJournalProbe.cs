@@ -1,0 +1,293 @@
+using Akka.Actor;
+using Akka.Persistence;
+using HaMi.Agentic.Cli.Features.Development;
+using Microsoft.Extensions.AI;
+
+internal static partial class PersistenceBridgeProbe
+{
+    private const string SelectionFixtureModel = "fixture-selector";
+    private sealed record AdmitSelection(OrderOperationReservation Request, OrderSelectionIntent Intent);
+    private sealed record CommitSelection(OrderSelectionRecord Record);
+
+    private static OrderRequiredOperation[] SelectionRequiredAfter(DevelopmentOrderBudgetPolicy policy) =>
+        [new("S01", "model", 30), new("S01", "guest", 30), new("S02", "model", 30),
+            new("S02", "guest", 30), new("FINAL", "guest", policy.FinalVerificationSeconds)];
+
+    // Same actor, claim, journal, durability guard and reducer. This fixture
+    // stops at the S01 selection boundary; execution integration follows S04.
+    private sealed partial class BridgeActor
+    {
+        private void ConfigureSelectionFixture(DevelopmentJobStateStore.Lease owner,
+            DevelopmentOrderApproval approval, OrderAgentCatalog catalog)
+        {
+            OrderCheck.Require(archive == DevelopmentOrderArchive.From(approval) && archive.Binding == claim.Binding
+                && limits == approval.EffectiveLimits && policy.Sha256 == approval.BudgetPolicy.Sha256,
+                "ORDER_SELECTION_ACTOR_PROFILE");
+            owner.RequireOrderSelectionCatalog(approval, catalog);
+
+            BridgeState Fold(BridgeState previous, string evt)
+            {
+                if (evt.StartsWith("start-v1:", StringComparison.Ordinal))
+                {
+                    var start = DevelopmentOrderOperationLedger.DecodeStart(evt);
+                    return previous with { Stage = 1, Ledger = previous.Ledger.Start(start, claim.ArchiveHash, limits, policy) };
+                }
+                if (evt.StartsWith("reserve-v4:", StringComparison.Ordinal)
+                    || evt.StartsWith("budget-stop-v1:", StringComparison.Ordinal))
+                {
+                    var request = evt.StartsWith("reserve-v4:", StringComparison.Ordinal)
+                        ? DevelopmentOrderOperationLedger.DecodeReservation(evt)
+                        : DevelopmentOrderOperationLedger.DecodeBudgetStop(evt).Request;
+                    OrderCheck.Require(request is { Step: "S01", Kind: "selection", ReservedSeconds: 30 },
+                        "ORDER_SELECTION_FIXTURE_RESERVATION");
+                    var intent = owner.RequireOrderSelectionIntent(approval, catalog, request);
+                    OrderCheck.Require(intent.SelectorModel == SelectionFixtureModel, "ORDER_SELECTION_FIXTURE_MODEL");
+                    var admission = DevelopmentOrderAdmission.Decide(claim, previous.Ledger, request, SelectionRequiredAfter(policy));
+                    OrderCheck.Require(admission.Event == evt, "ORDER_SELECTION_ADMISSION_EVENT");
+                    return previous with { Ledger = admission.Ledger };
+                }
+                var record = DevelopmentOrderOperationLedger.DecodeSelection(evt);
+                OrderCheck.Require(record.Intent.StepId == "S01", "ORDER_SELECTION_FIXTURE_STEP");
+                owner.RequireOrderSelectionRecord(approval, catalog, record);
+                return previous with { Ledger = previous.Ledger.RecordSelection(claim, approval, catalog, record) };
+            }
+
+            void RequireReadback()
+            {
+                OrderCheck.Require(recovered, "ORDER_SELECTION_RECOVERY_INCOMPLETE");
+                owner.RequireOrderSelectionCatalog(approval, catalog);
+                if (state.Ledger.Pending is { } pending)
+                    owner.ValidatePendingOrderSelection(approval, catalog, pending);
+                if (state.Ledger.BudgetStop is { } stop)
+                    _ = owner.RequireOrderSelectionIntent(approval, catalog, stop.Request);
+                if (state.Ledger.S01Selection is { } record)
+                    owner.RequireOrderSelectionRecord(approval, catalog, record);
+            }
+
+            void Handle(Action action)
+            {
+                try
+                {
+                    RequireReadback();
+                    action();
+                }
+                catch (Exception ex) when (ex is InvalidOperationException or IOException or System.Text.Json.JsonException)
+                {
+                    Sender.Tell(new Status.Failure(ex));
+                }
+            }
+
+            void Append(string evt)
+            {
+                var next = Fold(state, evt);
+                IActorRef reply = Sender;
+                Persist(evt, _ =>
+                {
+                    state = next;
+                    // Only the fresh acknowledged reservation grants a local
+                    // one-shot permit, never an event read during Recover.
+                    if (evt.StartsWith("reserve-v4:", StringComparison.Ordinal)
+                        && state.Ledger.Pending is { } reserved)
+                        owner.AuthorizeFreshOrderSelectionDispatch(approval, catalog, state.Ledger, reserved);
+                    reply.Tell(state);
+                });
+            }
+
+            Recover<string>(evt => state = Fold(state, evt));
+            Recover<RecoveryCompleted>(_ => recovered = true);
+            Command<ReadState>(_ => Handle(() => Sender.Tell(state)));
+            Command<Advance>(command => Handle(() =>
+            {
+                OrderCheck.Require(state.Stage == 0 && command.Event.StartsWith("start-v1:", StringComparison.Ordinal),
+                    "ORDER_SELECTION_FIXTURE_START");
+                Append(command.Event);
+            }));
+            Command<AdmitSelection>(command => Handle(() =>
+            {
+                OrderCheck.Require(command.Request is { Step: "S01", Kind: "selection", ReservedSeconds: 30 }
+                    && command.Intent.SelectorModel == SelectionFixtureModel, "ORDER_SELECTION_FIXTURE_RESERVATION");
+                var admission = DevelopmentOrderAdmission.Decide(claim, state.Ledger, command.Request, SelectionRequiredAfter(policy));
+                owner.StoreOrderSelectionIntent(approval, catalog, command.Request, command.Intent);
+                Append(admission.Event);
+            }));
+            Command<CommitSelection>(command => Handle(() =>
+                Append(DevelopmentOrderOperationLedger.EncodeSelection(command.Record))));
+        }
+    }
+
+    internal static async Task SelfTestSelectionJournalAsync(string repo)
+    {
+        await SelectionJournalCaseAsync(repo, unique: false, incomplete: false);
+        await SelectionJournalCaseAsync(repo, unique: false, incomplete: true);
+        await SelectionJournalCaseAsync(repo, unique: true, incomplete: false);
+        await SelectionJournalCaseAsync(repo, unique: false, incomplete: false, skipDispatch: true);
+        Console.WriteLine("PASS: guarded Akka/SQLite selection journal, fresh reservation, protected catalog/dispatch/decision, replay and unknown-effect block; no live dispatch.");
+    }
+
+    private static async Task SelectionJournalCaseAsync(string repo, bool unique, bool incomplete, bool skipDispatch = false)
+    {
+        bool unknown = incomplete || skipDispatch;
+        int expectedCalls = unique || skipDispatch ? 0 : 1;
+        var approval = OrderAgentSelectionTests.CreateFixtureApproval(repo, selectionBudget: true);
+        var policy = approval.BudgetPolicy;
+        var standard = OrderAgentCatalog.CreatePair("fixture-standard");
+        var calculator = standard.Eligible(approval, "S01").Single();
+        var alternate = OrderAgentCatalog.CreatePair("fixture-integer-boundaries").Eligible(approval, "S01").Single();
+        alternate = alternate with
+        {
+            Specialization = "Synthetic integer boundary specialist.",
+            Profile = alternate.Profile with
+            {
+                Identity = alternate.Profile.Identity with { Id = "fixture-boundaries", ProfileHash = new string('B', 64) }
+            }
+        };
+        var formatter = standard.Eligible(approval, "S02").Single();
+        var catalog = unique ? new OrderAgentCatalog([calculator, formatter]) : new OrderAgentCatalog([calculator, alternate, formatter]);
+        string root = Path.Combine(Path.GetTempPath(), "hami-job-probe-" + Guid.NewGuid().ToString("N"));
+        var store = DevelopmentJobStateRoot.OpenOrderProbeFixture(root, create: true);
+        using var fake = new DevelopmentAiGenerator.ScriptedChatClient(
+            """{"agentId":"fixture-boundaries","rationale":"Matches the reviewed integer boundary objective."}""",
+            incomplete ? ChatFinishReason.Length : ChatFinishReason.Stop);
+        try
+        {
+            DevelopmentOrderClaim claim;
+            DevelopmentOrderOperationLedger expected;
+            OrderOperationReservation? reservation = null;
+            string journal;
+            using (var owner = store.AcquireOrder(approval.Binding.IssueNumber))
+            {
+                owner.ClaimOrder(Guid.NewGuid().ToString("N"), approval);
+                claim = owner.CurrentOrder ?? throw new InvalidOperationException("Claim missing.");
+                using var host = await OrderJournalHost.OpenAsync(owner, first: true);
+                journal = host.Database;
+                try
+                {
+                    owner.StoreOrderSelectionCatalog(approval, catalog);
+                    var actor = SelectionFixtureActor(host, owner, root, approval, catalog);
+                    var empty = await AskImportAsync(host, actor, new ReadState());
+                    OrderCheck.Require(empty.Stage == 0 && empty.Ledger == new DevelopmentOrderOperationLedger(),
+                        "ORDER_SELECTION_JOURNAL_EMPTY");
+                    var started = await AskImportAsync(host, actor, new Advance(DevelopmentOrderOperationLedger.EncodeStart(
+                        new(1, claim.ArchiveHash, DateTime.UtcNow.Ticks))));
+                    var intent = OrderSelectionIntent.Create(claim, approval, "S01", catalog, SelectionFixtureModel);
+                    var pending = started.Ledger;
+                    OrderAgentSelectionDecision? chosen = null;
+                    if (unique)
+                    {
+                        chosen = await OrderAgentSelection.SelectOfflineAsync(approval, Guid.ParseExact(claim.JobId, "N"),
+                            "S01", 1, catalog, fake, SelectionFixtureModel, CancellationToken.None);
+                    }
+                    else
+                    {
+                        reservation = pending.Propose(claim.JobId, "S01", "selection", 30, DateTime.UtcNow.Ticks, null, intent.Digest());
+                        var admission = DevelopmentOrderAdmission.Decide(claim, pending, reservation, SelectionRequiredAfter(policy));
+                        var ack = await AskImportAsync(host, actor, new AdmitSelection(reservation, intent));
+                        DevelopmentOrderAdmission.RequireAcknowledged(claim, admission, ack.Ledger);
+                        pending = ack.Ledger;
+                        OrderCheck.Require(pending.Pending == reservation, "ORDER_SELECTION_JOURNAL_ACK");
+                        var reserved = reservation;
+                        if (!skipDispatch)
+                        {
+                            using var deadline = DevelopmentOrderDispatchDeadline.Start(pending, reserved, CancellationToken.None);
+                            owner.ConsumeOrderSelectionDispatch(approval, catalog, pending, reserved);
+                            try
+                            {
+                                chosen = await OrderAgentSelection.SelectOfflineAsync(approval, Guid.ParseExact(claim.JobId, "N"),
+                                    "S01", 1, catalog, fake, SelectionFixtureModel, deadline.Token);
+                            }
+                            catch (InvalidOperationException ex) when (incomplete && ex.Message == "ORDER_MODEL_RESPONSE_INCOMPLETE")
+                            {
+                                // Dispatched but not completed: no decision receipt, no retry.
+                            }
+                            RejectImport(() => owner.ConsumeOrderSelectionDispatch(approval, catalog, pending, reserved));
+                        }
+                        await RejectImportAsync(() => AskImportAsync(host, actor, new AdmitSelection(reserved, intent)));
+                    }
+                    OrderCheck.Require(fake.Calls == expectedCalls && (chosen is null) == unknown,
+                        "ORDER_SELECTION_JOURNAL_CALLS");
+                    if (chosen is not null)
+                    {
+                        var record = new OrderSelectionRecord(1, intent, reservation, chosen, DateTime.UtcNow.Ticks);
+                        await RejectImportAsync(() => AskImportAsync(host, actor, new CommitSelection(record)));
+                        owner.StoreOrderSelectionRecord(approval, catalog, pending, record);
+                        // Durable receipt alone is not a journalled decision.
+                        OrderCheck.Require((await AskImportAsync(host, actor, new ReadState())).Ledger == pending,
+                            "ORDER_SELECTION_ORPHAN_RECORD");
+                        var accepted = await AskImportAsync(host, actor, new CommitSelection(record));
+                        expected = pending.RecordSelection(claim, approval, catalog, record);
+                        OrderCheck.Require(accepted.Ledger == expected, "ORDER_SELECTION_JOURNAL_DECISION_ACK");
+                        await RejectImportAsync(() => AskImportAsync(host, actor, new CommitSelection(record)));
+                    }
+                    else
+                        expected = pending;
+                    host.Guard.RequireObserved();
+                }
+                finally
+                {
+                    await host.StopAsync();
+                }
+            }
+
+            using (var owner = store.AcquireOrder(approval.Binding.IssueNumber))
+            {
+                OrderCheck.Require(owner.CurrentOrder == claim, "ORDER_SELECTION_REOPEN_CLAIM");
+                using var host = await OrderJournalHost.OpenAsync(owner, first: false);
+                try
+                {
+                    var actor = SelectionFixtureActor(host, owner, root, approval, catalog);
+                    var recovered = await AskImportAsync(host, actor, new ReadState());
+                    host.Guard.RequireObserved();
+                    OrderCheck.Require(recovered.Ledger == expected && recovered.Ledger.Models == (unique ? 0 : 1)
+                        && recovered.Ledger.ReservedSeconds == (unique ? 0 : 30) && recovered.Ledger.Guests == 0
+                        && recovered.Ledger.LatestCandidate is null
+                        && DevelopmentOrderWorkflow.Select(claim, recovered.Ledger) == (unknown
+                            ? OrderWorkflowAction.ReconcilePending : OrderWorkflowAction.GenerateCalculator),
+                        "ORDER_SELECTION_JOURNAL_REPLAY");
+                    if (reservation is { } reserved)
+                    {
+                        var intent = owner.RequireOrderSelectionIntent(approval, catalog, reserved);
+                        if (skipDispatch)
+                            OrderCheck.Require(!File.Exists(journal + ".selection-dispatch-1"), "ORDER_SELECTION_PRE_DISPATCH_RECEIPT");
+                        else
+                            owner.RequireOrderSelectionDispatch(approval, catalog, reserved);
+                        if (unknown)
+                            RejectImport(() => owner.ConsumeOrderSelectionDispatch(approval, catalog, recovered.Ledger, reserved));
+                        await RejectImportAsync(() => AskImportAsync(host, actor, new AdmitSelection(reserved, intent)));
+                    }
+                    await TamperAsync(journal + ".selection-catalog");
+                    await TamperAsync(skipDispatch ? journal + ".selection-intent-1"
+                        : incomplete ? journal + ".selection-dispatch-1" : journal + ".selection-S01");
+                    OrderCheck.Require((await AskImportAsync(host, actor, new ReadState())).Ledger == expected
+                        && fake.Calls == expectedCalls, "ORDER_SELECTION_JOURNAL_UNCHANGED");
+
+                    async Task TamperAsync(string path)
+                    {
+                        byte[] bytes = File.ReadAllBytes(path);
+                        File.WriteAllBytes(path, [.. bytes, 0x20]);
+                        try { await RejectImportAsync(() => AskImportAsync(host, actor, new ReadState())); }
+                        finally { File.WriteAllBytes(path, bytes); }
+                    }
+                }
+                finally
+                {
+                    await host.StopAsync();
+                }
+            }
+            Console.WriteLine("PASS: selection journal " + (unique ? "unique" : skipDispatch ? "pre-dispatch pending" : incomplete ? "unknown" : "charged") + " reopened without effects.");
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    private static IActorRef SelectionFixtureActor(OrderJournalHost host, DevelopmentJobStateStore.Lease owner,
+        string root, DevelopmentOrderApproval approval, OrderAgentCatalog catalog)
+    {
+        var claim = owner.CurrentOrder ?? throw new InvalidOperationException("Claim missing.");
+        var archive = owner.RequireArchivedOrder();
+        return host.System.ActorOf(Props.Create(() => new BridgeActor(claim, archive, archive.EffectiveLimits,
+            approval.BudgetPolicy, owner, false, false, false, root, null, null, CancellationToken.None,
+            null, null, false, false, false, approval, catalog)), "bridge");
+    }
+}

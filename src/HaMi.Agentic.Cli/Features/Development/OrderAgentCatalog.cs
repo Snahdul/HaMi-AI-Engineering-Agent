@@ -34,6 +34,8 @@ internal sealed class OrderAgentCatalog
 
     internal string Sha256 { get; }
 
+    internal byte[] Snapshot() => OrderStorageJson.Encode(entries, DevelopmentJobState.MaxBytes);
+
     // Only the already-supported Pair execution roles. A future host must
     // independently authorize the supplied model and this catalog before use.
     // These identities do not replace or migrate any historical assignment.

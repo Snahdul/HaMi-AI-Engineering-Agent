@@ -445,6 +445,7 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
         private readonly string approvalPath;
         private readonly string journalPath;
         private bool freshOrder;
+        private OrderOperationReservation? freshSelectionReservation;
         private readonly bool orderClaim;
         private byte[]? legacyClaim;
         private readonly int issue;
@@ -591,11 +592,13 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
 
         private bool JournalFilesExist() =>
             new[] { journalPath, journalPath + "-journal", journalPath + "-wal", journalPath + "-shm",
-                ArtifactPath("S01"), ArtifactPath("S02"), journalPath + FailedPairImport.Suffix }.Any(RegularFileExists)
+                ArtifactPath("S01"), ArtifactPath("S02"), journalPath + FailedPairImport.Suffix,
+                journalPath + ".selection-catalog", journalPath + ".selection-S01", journalPath + ".selection-S02" }.Any(RegularFileExists)
             || Enumerable.Range(1, OrderCandidateCheckpoint.MaxSequence)
                 .Any(sequence => RegularFileExists(CandidatePath(sequence)) || RegularFileExists(OperationEvidencePath(sequence))
                     || RegularFileExists(GuestReportPath(sequence)) || RegularFileExists(SnapshotManifestPath(sequence))
                     || RegularFileExists(GuestDispatchPath(sequence)) || RegularFileExists(ModelDispatchPath(sequence))
+                    || RegularFileExists(SelectionIntentPath(sequence)) || RegularFileExists(SelectionDispatchPath(sequence))
                     || RegularFileExists(journalPath + ".guest-failure-" + sequence.ToString(CultureInfo.InvariantCulture)));
 
         // Fixed, host-owned path; only the same lease that made the claim
@@ -931,6 +934,193 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
                 && candidate.ObservedUtcTicks <= evidence.ObservedUtcTicks, "ORDER_MODEL_EVIDENCE_CANDIDATE");
             RequireOrderModelDispatch(evidence.Reservation, accepted, imported);
             _ = RequireOrderCandidate(candidate);
+        }
+
+        // Selection evidence belongs to the existing order lease and private
+        // journal root. These immutable receipts are not workflow state.
+        private DevelopmentOrderClaim RequireSelectionArchive(DevelopmentOrderApproval approval)
+        {
+            RequireOrderStorage();
+            var claim = CurrentOrder ?? throw new InvalidOperationException("Order claim missing.");
+            OrderCheck.Require(claim.Binding == approval.Binding && approval.BudgetPolicy.AgentSelectionEnabled
+                && claim.Binding.IssueNumber == 900001 && claim.Binding.OwnerId == 42
+                && claim.Binding.OwnerLogin == "fixture-owner"
+                && RequireArchivedOrder() == DevelopmentOrderArchive.From(approval), "ORDER_SELECTION_OFFLINE_ONLY");
+            return claim;
+        }
+
+        internal void StoreOrderSelectionCatalog(DevelopmentOrderApproval approval, OrderAgentCatalog catalog)
+        {
+            _ = RequireSelectionArchive(approval);
+            ValidateOrderJournalFiles();
+            WriteNew(journalPath + ".selection-catalog", catalog.Snapshot());
+            RequireOrderSelectionCatalog(approval, catalog);
+        }
+
+        internal void RequireOrderSelectionCatalog(DevelopmentOrderApproval approval, OrderAgentCatalog catalog)
+        {
+            _ = RequireSelectionArchive(approval);
+            RequireSelectionBytes(journalPath + ".selection-catalog", catalog.Snapshot(), DevelopmentJobState.MaxBytes);
+        }
+
+        private byte[] ReadSelectionBytes(string path, int maxBytes)
+        {
+            OrderCheck.Require(RegularFileExists(path), "ORDER_SELECTION_EVIDENCE_MISSING");
+            validatePrivateEntry!(path, false);
+            return DevelopmentJobEvidence.ReadBoundedFile(path, maxBytes);
+        }
+
+        private void RequireSelectionBytes(string path, byte[] expected, int maxBytes) =>
+            OrderCheck.Require(ReadSelectionBytes(path, maxBytes).AsSpan().SequenceEqual(expected),
+                "ORDER_SELECTION_EVIDENCE_BYTES");
+
+        private string SelectionIntentPath(int sequence) =>
+            journalPath + ".selection-intent-" + sequence.ToString(CultureInfo.InvariantCulture);
+
+        private string SelectionDispatchPath(int sequence) =>
+            journalPath + ".selection-dispatch-" + sequence.ToString(CultureInfo.InvariantCulture);
+
+        private string SelectionRecordPath(string step) => step switch
+        {
+            "S01" => journalPath + ".selection-S01",
+            "S02" => journalPath + ".selection-S02",
+            _ => throw new InvalidOperationException("ORDER_SELECTION_STEP")
+        };
+
+        private static int BoundSelectionSequence(DevelopmentOrderClaim claim, OrderOperationReservation reservation)
+        {
+            string prefix = claim.JobId + ":";
+            string id = reservation.OperationId;
+            OrderCheck.Require(reservation is { Version: 4, Kind: "selection", Assignment: null }
+                && OrderCheck.Hash(reservation.SnapshotHash) && reservation.ReservedSeconds > 0
+                && reservation.ObservedUtcTicks > 0, "ORDER_SELECTION_RESERVATION");
+            if (!id.StartsWith(prefix, StringComparison.Ordinal)
+                || !int.TryParse(id.AsSpan(prefix.Length), NumberStyles.None, CultureInfo.InvariantCulture, out int sequence)
+                || sequence is < 1 or > OrderCandidateCheckpoint.MaxSequence
+                || id != prefix + sequence.ToString(CultureInfo.InvariantCulture))
+                throw new InvalidOperationException("ORDER_SELECTION_SEQUENCE");
+            return sequence;
+        }
+
+        // Before appending the reservation event. A pre-ack orphan intent
+        // never permits dispatch and is not overwritten on recovery.
+        internal void StoreOrderSelectionIntent(DevelopmentOrderApproval approval, OrderAgentCatalog catalog,
+            OrderOperationReservation reservation, OrderSelectionIntent intent)
+        {
+            var claim = RequireSelectionArchive(approval);
+            RequireOrderSelectionCatalog(approval, catalog);
+            int sequence = BoundSelectionSequence(claim, reservation);
+            RequireBoundSelectionIntent(claim, approval, catalog, reservation, intent);
+            WriteNew(SelectionIntentPath(sequence), OrderStorageJson.Encode(intent, DevelopmentOrderOperationLedger.EventMaxBytes));
+            _ = RequireOrderSelectionIntent(approval, catalog, reservation);
+        }
+
+        // Invoked only by the live Persist callback of the guarded actor,
+        // never by the recovery fold. The permit is intentionally not durable.
+        internal void AuthorizeFreshOrderSelectionDispatch(DevelopmentOrderApproval approval, OrderAgentCatalog catalog,
+            DevelopmentOrderOperationLedger acknowledged, OrderOperationReservation reservation)
+        {
+            var claim = RequireSelectionArchive(approval);
+            OrderCheck.Require(acknowledged.Pending == reservation && acknowledged.ArchiveHash == claim.ArchiveHash
+                && acknowledged.AgentSelectionEnabled, "ORDER_SELECTION_DISPATCH_PENDING");
+            var (path, _) = BoundSelectionDispatch(approval, catalog, reservation);
+            OrderCheck.Require(!RegularFileExists(path), "ORDER_SELECTION_DISPATCH_ALREADY_CONSUMED");
+            OrderCheck.Require(Interlocked.CompareExchange(ref freshSelectionReservation, reservation, null) is null,
+                "ORDER_SELECTION_DISPATCH_ALREADY_PREPARED");
+        }
+
+        private static void RequireBoundSelectionIntent(DevelopmentOrderClaim claim, DevelopmentOrderApproval approval,
+            OrderAgentCatalog catalog, OrderOperationReservation reservation, OrderSelectionIntent intent) =>
+            OrderCheck.Require(intent.SelectorModel is not null && intent == OrderSelectionIntent.Create(claim, approval,
+                reservation.Step, catalog, intent.SelectorModel) && reservation.SnapshotHash == intent.Digest(),
+                "ORDER_SELECTION_INTENT");
+
+        internal OrderSelectionIntent RequireOrderSelectionIntent(DevelopmentOrderApproval approval,
+            OrderAgentCatalog catalog, OrderOperationReservation reservation)
+        {
+            var claim = RequireSelectionArchive(approval);
+            RequireOrderSelectionCatalog(approval, catalog);
+            int sequence = BoundSelectionSequence(claim, reservation);
+            var intent = OrderStorageJson.Decode<OrderSelectionIntent>(ReadSelectionBytes(SelectionIntentPath(sequence),
+                DevelopmentOrderOperationLedger.EventMaxBytes), DevelopmentOrderOperationLedger.EventMaxBytes);
+            RequireBoundSelectionIntent(claim, approval, catalog, reservation, intent);
+            return intent;
+        }
+
+        private (string Path, byte[] Bytes) BoundSelectionDispatch(DevelopmentOrderApproval approval,
+            OrderAgentCatalog catalog, OrderOperationReservation reservation)
+        {
+            var claim = RequireSelectionArchive(approval);
+            int sequence = BoundSelectionSequence(claim, reservation);
+            var intent = RequireOrderSelectionIntent(approval, catalog, reservation);
+            return (SelectionDispatchPath(sequence), OrderStorageJson.Encode(new
+            {
+                Version = 1,
+                claim.ArchiveHash,
+                Reservation = reservation,
+                Intent = intent
+            }, DevelopmentOrderOperationLedger.EventMaxBytes));
+        }
+
+        // Caller must hold a fresh persist ACK in this process, never just a
+        // recovered Pending. CreateNew is the additional once-only effect gate.
+        internal void ConsumeOrderSelectionDispatch(DevelopmentOrderApproval approval, OrderAgentCatalog catalog,
+            DevelopmentOrderOperationLedger acknowledged, OrderOperationReservation reservation)
+        {
+            var claim = RequireSelectionArchive(approval);
+            OrderCheck.Require(acknowledged.Pending == reservation && acknowledged.ArchiveHash == claim.ArchiveHash
+                && acknowledged.AgentSelectionEnabled, "ORDER_SELECTION_DISPATCH_PENDING");
+            var limits = acknowledged.CurrentLimits ?? throw new InvalidOperationException("Order budget missing.");
+            _ = acknowledged.DispatchAllowance(limits, reservation.OperationId, DateTime.UtcNow.Ticks);
+            var (path, bytes) = BoundSelectionDispatch(approval, catalog, reservation);
+            // A newly acquired lease has no transient ACK permit,
+            // even if the previous process died before writing a receipt.
+            OrderCheck.Require(Interlocked.Exchange(ref freshSelectionReservation, null) == reservation,
+                "ORDER_SELECTION_DISPATCH_NOT_FRESH");
+            OrderCheck.Require(!RegularFileExists(path), "ORDER_SELECTION_DISPATCH_ALREADY_CONSUMED");
+            WriteNew(path, bytes);
+            RequireOrderSelectionDispatch(approval, catalog, reservation);
+        }
+
+        internal void RequireOrderSelectionDispatch(DevelopmentOrderApproval approval, OrderAgentCatalog catalog,
+            OrderOperationReservation reservation)
+        {
+            var (path, bytes) = BoundSelectionDispatch(approval, catalog, reservation);
+            RequireSelectionBytes(path, bytes, DevelopmentOrderOperationLedger.EventMaxBytes);
+        }
+
+        internal void ValidatePendingOrderSelection(DevelopmentOrderApproval approval, OrderAgentCatalog catalog,
+            OrderOperationReservation reservation)
+        {
+            var (path, bytes) = BoundSelectionDispatch(approval, catalog, reservation);
+            if (RegularFileExists(path))
+                RequireSelectionBytes(path, bytes, DevelopmentOrderOperationLedger.EventMaxBytes);
+        }
+
+        internal void StoreOrderSelectionRecord(DevelopmentOrderApproval approval, OrderAgentCatalog catalog,
+            DevelopmentOrderOperationLedger before, OrderSelectionRecord record)
+        {
+            var claim = RequireSelectionArchive(approval);
+            RequireOrderSelectionCatalog(approval, catalog);
+            _ = before.RecordSelection(claim, approval, catalog, record);
+            if (record.Reservation is { } reserved)
+                RequireOrderSelectionDispatch(approval, catalog, reserved);
+            WriteNew(SelectionRecordPath(record.Intent.StepId),
+                OrderStorageJson.Encode(record, DevelopmentOrderOperationLedger.EventMaxBytes));
+            RequireOrderSelectionRecord(approval, catalog, record);
+        }
+
+        internal void RequireOrderSelectionRecord(DevelopmentOrderApproval approval, OrderAgentCatalog catalog,
+            OrderSelectionRecord record)
+        {
+            var claim = RequireSelectionArchive(approval);
+            RequireOrderSelectionCatalog(approval, catalog);
+            record.Validate(claim, approval, catalog);
+            if (record.Reservation is { } reserved)
+                RequireOrderSelectionDispatch(approval, catalog, reserved);
+            RequireSelectionBytes(SelectionRecordPath(record.Intent.StepId),
+                OrderStorageJson.Encode(record, DevelopmentOrderOperationLedger.EventMaxBytes),
+                DevelopmentOrderOperationLedger.EventMaxBytes);
         }
 
         private string ModelDispatchPath(int sequence) =>

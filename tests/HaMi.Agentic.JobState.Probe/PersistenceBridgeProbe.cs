@@ -4794,7 +4794,7 @@ internal static partial class PersistenceBridgeProbe
             CalculatorRecoveryPair(root), DevelopmentOrderCalculatorVerifier.ReadStagedPair(Path.Combine(root, "formatter-stage")));
     }
 
-    private sealed class BridgeActor : ReceivePersistentActor
+    private sealed partial class BridgeActor : ReceivePersistentActor
     {
         private BridgeState state = new(0, null, new());
         private bool recovered;
@@ -4816,7 +4816,8 @@ internal static partial class PersistenceBridgeProbe
             PairAcceptanceProfile? acceptance = null, string? baselineRepository = null,
             CancellationToken cancellationToken = default, FailedPairHandover? importSource = null,
             OrderGitBaseline? importBaseline = null, bool liveImport = false, bool inspectHistoricalCorrection = false,
-            bool formatterDiagnostics = false)
+            bool formatterDiagnostics = false, DevelopmentOrderApproval? selectionApproval = null,
+            OrderAgentCatalog? selectionCatalog = null)
         {
             OrderCheck.Require(!formatterDiagnostics || importSource is not null
                 && (!liveImport || FailedPairImport.IsAutonomousLiveBinding(claim.Binding)),
@@ -4846,6 +4847,16 @@ internal static partial class PersistenceBridgeProbe
             this.archive = archive;
             this.limits = limits;
             this.policy = policy;
+            if (selectionApproval is not null || selectionCatalog is not null)
+            {
+                OrderCheck.Require(selectionApproval is not null && selectionCatalog is not null
+                    && policy.AgentSelectionEnabled && acceptance is null && importSource is null
+                    && !modelScenario && !softScenario && !calculatorScenario && !liveImport
+                    && !inspectHistoricalCorrection && !formatterDiagnostics, "ORDER_SELECTION_ACTOR_PROFILE");
+                ConfigureSelectionFixture(owner, selectionApproval!, selectionCatalog!);
+                return;
+            }
+            OrderCheck.Require(!policy.AgentSelectionEnabled, "ORDER_SELECTION_ACTOR_PROFILE");
             bool autonomous = FailedPairImport.IsAutonomousCorrectionBudget(limits);
             OrderCheck.Require(!autonomous || formatterDiagnostics
                 && (liveImport ? FailedPairImport.IsAutonomousLiveBinding(claim.Binding)
