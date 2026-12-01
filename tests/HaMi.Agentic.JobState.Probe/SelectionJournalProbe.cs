@@ -9,45 +9,57 @@ internal static partial class PersistenceBridgeProbe
     private sealed record AdmitSelection(OrderOperationReservation Request, OrderSelectionIntent Intent);
     private sealed record CommitSelection(OrderSelectionRecord Record);
 
-    private static OrderRequiredOperation[] SelectionRequiredAfter(DevelopmentOrderBudgetPolicy policy) =>
-        [new("S01", "model", 30), new("S01", "guest", 30), new("S02", "model", 30),
-            new("S02", "guest", 30), new("FINAL", "guest", policy.FinalVerificationSeconds)];
+    private static OrderRequiredOperation[] SelectionRequiredAfter(DevelopmentOrderBudgetPolicy policy, string step = "S01") =>
+        step switch
+        {
+            "S01" => [new("S01", "model", 30), new("S01", "guest", 30), new("S02", "model", 30),
+                new("S02", "guest", 30), new("FINAL", "guest", policy.FinalVerificationSeconds)],
+            "S02" => [new("S02", "model", 30), new("S02", "guest", 30), new("FINAL", "guest", policy.FinalVerificationSeconds)],
+            _ => throw new InvalidOperationException("ORDER_SELECTION_FIXTURE_STEP")
+        };
 
-    // Same actor, claim, journal, durability guard and reducer. This fixture
-    // stops at the S01 selection boundary; execution integration follows S04.
+    // One journal and one actor. The selection-only probe and the integrated
+    // calculator fixture use the same event/receipt and fresh-ACK boundary.
     private sealed partial class BridgeActor
     {
+        private Func<BridgeState, string, BridgeState?>? selectionFold;
+        private Action? selectionReadback;
+
         private void ConfigureSelectionFixture(DevelopmentJobStateStore.Lease owner,
-            DevelopmentOrderApproval approval, OrderAgentCatalog catalog)
+            DevelopmentOrderApproval approval, OrderAgentCatalog catalog, string root, bool pairExecution)
         {
             OrderCheck.Require(archive == DevelopmentOrderArchive.From(approval) && archive.Binding == claim.Binding
                 && limits == approval.EffectiveLimits && policy.Sha256 == approval.BudgetPolicy.Sha256,
                 "ORDER_SELECTION_ACTOR_PROFILE");
             owner.RequireOrderSelectionCatalog(approval, catalog);
 
-            BridgeState Fold(BridgeState previous, string evt)
+            void RequireStage(BridgeState view, string step) => OrderCheck.Require(
+                step == "S01" && view.Stage == 1 || pairExecution && step == "S02" && view.Stage == 8
+                    && view.Ledger.AcceptedS01 is not null, "ORDER_SELECTION_FIXTURE_STEP");
+
+            BridgeState? FoldSelection(BridgeState previous, string evt)
             {
-                if (evt.StartsWith("start-v1:", StringComparison.Ordinal))
-                {
-                    var start = DevelopmentOrderOperationLedger.DecodeStart(evt);
-                    return previous with { Stage = 1, Ledger = previous.Ledger.Start(start, claim.ArchiveHash, limits, policy) };
-                }
                 if (evt.StartsWith("reserve-v4:", StringComparison.Ordinal)
                     || evt.StartsWith("budget-stop-v1:", StringComparison.Ordinal))
                 {
                     var request = evt.StartsWith("reserve-v4:", StringComparison.Ordinal)
                         ? DevelopmentOrderOperationLedger.DecodeReservation(evt)
                         : DevelopmentOrderOperationLedger.DecodeBudgetStop(evt).Request;
-                    OrderCheck.Require(request is { Step: "S01", Kind: "selection", ReservedSeconds: 30 },
-                        "ORDER_SELECTION_FIXTURE_RESERVATION");
+                    if (request.Kind != "selection")
+                        return null;
+                    RequireStage(previous, request.Step);
+                    OrderCheck.Require(request.ReservedSeconds == 30, "ORDER_SELECTION_FIXTURE_RESERVATION");
                     var intent = owner.RequireOrderSelectionIntent(approval, catalog, request);
                     OrderCheck.Require(intent.SelectorModel == SelectionFixtureModel, "ORDER_SELECTION_FIXTURE_MODEL");
-                    var admission = DevelopmentOrderAdmission.Decide(claim, previous.Ledger, request, SelectionRequiredAfter(policy));
+                    var admission = DevelopmentOrderAdmission.Decide(claim, previous.Ledger, request,
+                        SelectionRequiredAfter(policy, request.Step));
                     OrderCheck.Require(admission.Event == evt, "ORDER_SELECTION_ADMISSION_EVENT");
                     return previous with { Ledger = admission.Ledger };
                 }
+                if (!evt.StartsWith("selection-v1:", StringComparison.Ordinal))
+                    return null;
                 var record = DevelopmentOrderOperationLedger.DecodeSelection(evt);
-                OrderCheck.Require(record.Intent.StepId == "S01", "ORDER_SELECTION_FIXTURE_STEP");
+                RequireStage(previous, record.Intent.StepId);
                 owner.RequireOrderSelectionRecord(approval, catalog, record);
                 return previous with { Ledger = previous.Ledger.RecordSelection(claim, approval, catalog, record) };
             }
@@ -56,12 +68,27 @@ internal static partial class PersistenceBridgeProbe
             {
                 OrderCheck.Require(recovered, "ORDER_SELECTION_RECOVERY_INCOMPLETE");
                 owner.RequireOrderSelectionCatalog(approval, catalog);
-                if (state.Ledger.Pending is { } pending)
+                if (state.Ledger.Pending is { Kind: "selection" } pending)
                     owner.ValidatePendingOrderSelection(approval, catalog, pending);
-                if (state.Ledger.BudgetStop is { } stop)
+                if (state.Ledger.BudgetStop is { Request.Kind: "selection" } stop)
                     _ = owner.RequireOrderSelectionIntent(approval, catalog, stop.Request);
-                if (state.Ledger.S01Selection is { } record)
-                    owner.RequireOrderSelectionRecord(approval, catalog, record);
+                if (state.Ledger.S01Selection is { } calculatorSelection)
+                    owner.RequireOrderSelectionRecord(approval, catalog, calculatorSelection);
+                if (state.Ledger.S02Selection is { } formatterSelection)
+                    owner.RequireOrderSelectionRecord(approval, catalog, formatterSelection);
+                if (pairExecution && state.Ledger.AcceptedS01 is { } calculator)
+                {
+                    // Read the exact acceptance view, not the current ledger
+                    // with later selection events. Revalidate actual S01 bytes,
+                    // model/guest receipts, independent observation and scope.
+                    var model = state.CalculatorModel ?? throw new InvalidOperationException("Calculator model history missing.");
+                    var guest = state.CalculatorGuest ?? throw new InvalidOperationException("Calculator guest history missing.");
+                    var accepted = guest.AcceptS01(claim, calculator);
+                    var outcome = guest.LatestGuestOutcome ?? throw new InvalidOperationException("Calculator guest outcome missing.");
+                    _ = DevelopmentOrderFormatterVerifier.RequireInputs(owner, model, guest, accepted,
+                        ObserveCalculatorFixture(owner, claim, outcome), ObserveCalculatorBaseline(root, claim.Binding),
+                        CalculatorRecoveryPair(root));
+                }
             }
 
             void Handle(Action action)
@@ -79,7 +106,7 @@ internal static partial class PersistenceBridgeProbe
 
             void Append(string evt)
             {
-                var next = Fold(state, evt);
+                var next = FoldSelection(state, evt) ?? throw new InvalidOperationException("ORDER_SELECTION_EVENT");
                 IActorRef reply = Sender;
                 Persist(evt, _ =>
                 {
@@ -87,26 +114,49 @@ internal static partial class PersistenceBridgeProbe
                     // Only the fresh acknowledged reservation grants a local
                     // one-shot permit, never an event read during Recover.
                     if (evt.StartsWith("reserve-v4:", StringComparison.Ordinal)
-                        && state.Ledger.Pending is { } reserved)
+                        && state.Ledger.Pending is { Kind: "selection" } reserved)
                         owner.AuthorizeFreshOrderSelectionDispatch(approval, catalog, state.Ledger, reserved);
                     reply.Tell(state);
                 });
             }
 
-            Recover<string>(evt => state = Fold(state, evt));
-            Recover<RecoveryCompleted>(_ => recovered = true);
-            Command<ReadState>(_ => Handle(() => Sender.Tell(state)));
-            Command<Advance>(command => Handle(() =>
+            selectionFold = FoldSelection;
+            selectionReadback = RequireReadback;
+            if (!pairExecution)
             {
-                OrderCheck.Require(state.Stage == 0 && command.Event.StartsWith("start-v1:", StringComparison.Ordinal),
-                    "ORDER_SELECTION_FIXTURE_START");
-                Append(command.Event);
-            }));
+                BridgeState Fold(BridgeState previous, string evt)
+                {
+                    if (evt.StartsWith("start-v1:", StringComparison.Ordinal))
+                    {
+                        OrderCheck.Require(previous.Stage == 0, "ORDER_SELECTION_FIXTURE_START");
+                        var start = DevelopmentOrderOperationLedger.DecodeStart(evt);
+                        return previous with { Stage = 1, Ledger = previous.Ledger.Start(start, claim.ArchiveHash, limits, policy) };
+                    }
+                    return FoldSelection(previous, evt) ?? throw new InvalidOperationException("ORDER_SELECTION_EVENT");
+                }
+                Recover<string>(evt => state = Fold(state, evt));
+                Recover<RecoveryCompleted>(_ => recovered = true);
+                Command<ReadState>(_ => Handle(() => Sender.Tell(state)));
+                Command<Advance>(command => Handle(() =>
+                {
+                    OrderCheck.Require(state.Stage == 0 && command.Event.StartsWith("start-v1:", StringComparison.Ordinal),
+                        "ORDER_SELECTION_FIXTURE_START");
+                    var next = Fold(state, command.Event);
+                    IActorRef reply = Sender;
+                    Persist(command.Event, _ =>
+                    {
+                        state = next;
+                        reply.Tell(state);
+                    });
+                }));
+            }
             Command<AdmitSelection>(command => Handle(() =>
             {
-                OrderCheck.Require(command.Request is { Step: "S01", Kind: "selection", ReservedSeconds: 30 }
+                RequireStage(state, command.Request.Step);
+                OrderCheck.Require(command.Request is { Kind: "selection", ReservedSeconds: 30 }
                     && command.Intent.SelectorModel == SelectionFixtureModel, "ORDER_SELECTION_FIXTURE_RESERVATION");
-                var admission = DevelopmentOrderAdmission.Decide(claim, state.Ledger, command.Request, SelectionRequiredAfter(policy));
+                var admission = DevelopmentOrderAdmission.Decide(claim, state.Ledger, command.Request,
+                    SelectionRequiredAfter(policy, command.Request.Step));
                 owner.StoreOrderSelectionIntent(approval, catalog, command.Request, command.Intent);
                 Append(admission.Event);
             }));
@@ -282,12 +332,12 @@ internal static partial class PersistenceBridgeProbe
     }
 
     private static IActorRef SelectionFixtureActor(OrderJournalHost host, DevelopmentJobStateStore.Lease owner,
-        string root, DevelopmentOrderApproval approval, OrderAgentCatalog catalog)
+        string root, DevelopmentOrderApproval approval, OrderAgentCatalog catalog, bool pairExecution = false)
     {
         var claim = owner.CurrentOrder ?? throw new InvalidOperationException("Claim missing.");
         var archive = owner.RequireArchivedOrder();
         return host.System.ActorOf(Props.Create(() => new BridgeActor(claim, archive, archive.EffectiveLimits,
-            approval.BudgetPolicy, owner, false, false, false, root, null, null, CancellationToken.None,
+            approval.BudgetPolicy, owner, pairExecution, false, pairExecution, root, null, null, CancellationToken.None,
             null, null, false, false, false, approval, catalog)), "bridge");
     }
 }

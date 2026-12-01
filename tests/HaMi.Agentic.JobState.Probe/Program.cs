@@ -10,6 +10,12 @@ internal static class Program
 
     private static async Task<int> Main(string[] args)
     {
+        if (args.Length == 1 && args[0] == "agent-selection-pair-self-test")
+        {
+            await PersistenceBridgeProbe.SelfTestSelectionPairAsync();
+            return 0;
+        }
+
         if (args.Length == 2 && args[0] == "agent-selection-journal-self-test")
         {
             await PersistenceBridgeProbe.SelfTestSelectionJournalAsync(Path.GetFullPath(args[1]));
