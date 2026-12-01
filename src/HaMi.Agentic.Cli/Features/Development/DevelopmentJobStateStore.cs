@@ -648,6 +648,45 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
             return ReadInterruptedCorrectionFiles(statePath[..^5], validatePrivateEntry!, terminal: false);
         }
 
+        // Read-only historical #80 inspection. The fixed scope is the actual
+        // two-model/three-guest terminal correction, not an arbitrary V2 claim.
+        internal Dictionary<string, byte[]> ReadCompletedAutonomousSnapshot()
+        {
+            RequireOrderStorage();
+            OrderCheck.Require(issue == FailedPairImport.AutonomousLiveIssue,
+                "ORDER_AUTONOMOUS_TERMINAL_ISSUE");
+            _ = RequireOrderJournal();
+            return ReadCompletedAutonomousFiles(statePath[..^5], validatePrivateEntry!);
+        }
+
+        internal static Dictionary<string, byte[]> ReadCompletedAutonomousFiles(string prefix,
+            Action<string, bool> validate)
+        {
+            string root = Path.GetDirectoryName(prefix)!;
+            string name = Path.GetFileName(prefix);
+            OrderCheck.Require(name == "issue-80", "ORDER_AUTONOMOUS_TERMINAL_ISSUE");
+            string[] suffixes = [".json", ".order-approval", ".order.db", ".order.db.imported-s01",
+                ".order.db.candidate-1", ".order.db.evidence-1", ".order.db.model-dispatch-1",
+                ".order.db.snapshot-2", ".order.db.guest-dispatch-2", ".order.db.guest-failure-2",
+                ".order.db.candidate-3", ".order.db.evidence-3", ".order.db.model-dispatch-3",
+                ".order.db.snapshot-4", ".order.db.guest-dispatch-4", ".order.db.guest-report-4",
+                ".order.db.snapshot-5", ".order.db.guest-dispatch-5", ".order.db.guest-report-5"];
+            string[] names = suffixes.Select(suffix => name + suffix).ToArray();
+            string[] allowed = [.. names, name + ".lock"];
+            OrderCheck.Require(Directory.EnumerateFileSystemEntries(root, name + ".*")
+                .Select(Path.GetFileName).ToHashSet(StringComparer.Ordinal).SetEquals(allowed),
+                "ORDER_AUTONOMOUS_TERMINAL_SCOPE");
+            var snapshot = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+            foreach (string file in names)
+            {
+                string path = Path.Combine(root, file);
+                OrderCheck.Require(RegularFileExists(path), "ORDER_AUTONOMOUS_TERMINAL_FILE");
+                validate(path, false);
+                snapshot.Add(file, DevelopmentJobEvidence.ReadBoundedFile(path, 1024 * 1024));
+            }
+            return snapshot;
+        }
+
         // Caller holds the original issue and backend leases and has replayed
         // the private copy and confirmed guest absence immediately before this call.
         internal FailedCorrectionDisposition TerminateFailedCorrection(DevelopmentOrderOperationLedger ledger,
