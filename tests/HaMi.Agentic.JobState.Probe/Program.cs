@@ -318,6 +318,8 @@ internal static class Program
                 PairAcceptanceProfile.SelfTest();
                 AutonomousCorrectionBudgetProbe.Run();
                 await PersistenceBridgeProbe.SelfTestAbandonmentAsync();
+                await PersistenceBridgeProbe.SelfTestSelectionJournalAsync();
+                await PersistenceBridgeProbe.SelfTestSelectionPairAsync();
             });
         }
         if (ProbeTestPlan.Includes(selected, ProbeTestPlan.Ownership))

@@ -7,14 +7,16 @@ namespace HaMi.Agentic.Cli.Features.Development;
 
 internal static class OrderAgentSelectionTests
 {
-    internal static DevelopmentOrderApproval CreateFixtureApproval(string repo, bool selectionBudget = false)
+    internal static DevelopmentOrderApproval CreateFixtureApproval(string repo, bool selectionBudget = false) =>
+        CreateFixtureApproval(File.ReadAllText(Path.Combine(repo, "samples/DevelopmentOrder/pair-order.json")),
+            File.ReadAllBytes(Path.Combine(repo, "policies/development/pair-budget.fixture.policy.json")), selectionBudget);
+
+    internal static DevelopmentOrderApproval CreateFixtureApproval(string plan, byte[] policyBytes, bool selectionBudget)
     {
         // Same reviewed synthetic plan as the order/handover tests; no account or GitHub access.
-        string plan = File.ReadAllText(Path.Combine(repo, "samples/DevelopmentOrder/pair-order.json"))
-            .Replace("\r\n", "\n", StringComparison.Ordinal);
+        plan = plan.Replace("\r\n", "\n", StringComparison.Ordinal);
         byte[] body = Encoding.UTF8.GetBytes("\x60\x60\x60hami-order-json\n" + plan + "\x60\x60\x60\n");
         var order = DevelopmentOrder.ParseIssueBody(body);
-        byte[] policyBytes = File.ReadAllBytes(Path.Combine(repo, "policies/development/pair-budget.fixture.policy.json"));
         if (selectionBudget)
         {
             var json = JsonNode.Parse(Encoding.UTF8.GetString(policyBytes))!.AsObject();

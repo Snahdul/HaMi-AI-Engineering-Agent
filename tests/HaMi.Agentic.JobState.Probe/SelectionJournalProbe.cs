@@ -83,11 +83,24 @@ internal static partial class PersistenceBridgeProbe
                     // model/guest receipts, independent observation and scope.
                     var model = state.CalculatorModel ?? throw new InvalidOperationException("Calculator model history missing.");
                     var guest = state.CalculatorGuest ?? throw new InvalidOperationException("Calculator guest history missing.");
-                    var accepted = guest.AcceptS01(claim, calculator);
+                    var accepted = state.SelectionCalculatorAcceptance
+                        ?? throw new InvalidOperationException("Historical S01 acceptance missing.");
+                    OrderCheck.Require(accepted == guest.AcceptS01(claim, calculator), "ORDER_SELECTION_PAIR_ACCEPTANCE");
                     var outcome = guest.LatestGuestOutcome ?? throw new InvalidOperationException("Calculator guest outcome missing.");
-                    _ = DevelopmentOrderFormatterVerifier.RequireInputs(owner, model, guest, accepted,
-                        ObserveCalculatorFixture(owner, claim, outcome), ObserveCalculatorBaseline(root, claim.Binding),
-                        CalculatorRecoveryPair(root));
+                    var observed = ObserveCalculatorFixture(owner, claim, outcome);
+                    var baseline = ObserveCalculatorBaseline(root, claim.Binding);
+                    var stagedPair = CalculatorRecoveryPair(root);
+                    if (state.Ledger.S02Selection is not null)
+                    {
+                        // At later boundaries retain the exact pre-generation view,
+                        // not a ledger that has consumed the formatter/final work.
+                        var selected = state.FormatterInputState ?? state.OtherPairStopOrigin ?? state.Ledger;
+                        _ = DevelopmentOrderFormatterVerifier.RequireInputsAfterSelection(owner, model, guest, accepted,
+                            selected, approval, catalog, observed, baseline, stagedPair);
+                    }
+                    else
+                        _ = DevelopmentOrderFormatterVerifier.RequireInputs(owner, model, guest, accepted,
+                            observed, baseline, stagedPair);
                 }
             }
 
@@ -165,20 +178,37 @@ internal static partial class PersistenceBridgeProbe
         }
     }
 
-    internal static async Task SelfTestSelectionJournalAsync(string repo)
+    internal static Task SelfTestSelectionJournalAsync(string repo) =>
+        SelfTestSelectionJournalAsync(OrderAgentSelectionTests.CreateFixtureApproval(repo, selectionBudget: true));
+
+    // Regular platform regression uses the same embedded reviewed fixtures
+    // as the other probe cases, without depending on the process directory.
+    internal static Task SelfTestSelectionJournalAsync()
     {
-        await SelectionJournalCaseAsync(repo, unique: false, incomplete: false);
-        await SelectionJournalCaseAsync(repo, unique: false, incomplete: true);
-        await SelectionJournalCaseAsync(repo, unique: true, incomplete: false);
-        await SelectionJournalCaseAsync(repo, unique: false, incomplete: false, skipDispatch: true);
+        using Stream plan = typeof(PersistenceBridgeProbe).Assembly.GetManifestResourceStream("HaMi.Probe.Order")
+            ?? throw new InvalidOperationException("Order fixture missing.");
+        using var reader = new StreamReader(plan);
+        using Stream policy = typeof(PersistenceBridgeProbe).Assembly.GetManifestResourceStream("HaMi.Probe.BudgetPolicy")
+            ?? throw new InvalidOperationException("Budget policy fixture missing.");
+        using var bytes = new MemoryStream();
+        policy.CopyTo(bytes);
+        return SelfTestSelectionJournalAsync(OrderAgentSelectionTests.CreateFixtureApproval(reader.ReadToEnd(),
+            bytes.ToArray(), selectionBudget: true));
+    }
+
+    private static async Task SelfTestSelectionJournalAsync(DevelopmentOrderApproval approval)
+    {
+        await SelectionJournalCaseAsync(approval, unique: false, incomplete: false);
+        await SelectionJournalCaseAsync(approval, unique: false, incomplete: true);
+        await SelectionJournalCaseAsync(approval, unique: true, incomplete: false);
+        await SelectionJournalCaseAsync(approval, unique: false, incomplete: false, skipDispatch: true);
         Console.WriteLine("PASS: guarded Akka/SQLite selection journal, fresh reservation, protected catalog/dispatch/decision, replay and unknown-effect block; no live dispatch.");
     }
 
-    private static async Task SelectionJournalCaseAsync(string repo, bool unique, bool incomplete, bool skipDispatch = false)
+    private static async Task SelectionJournalCaseAsync(DevelopmentOrderApproval approval, bool unique, bool incomplete, bool skipDispatch = false)
     {
         bool unknown = incomplete || skipDispatch;
         int expectedCalls = unique || skipDispatch ? 0 : 1;
-        var approval = OrderAgentSelectionTests.CreateFixtureApproval(repo, selectionBudget: true);
         var policy = approval.BudgetPolicy;
         var standard = OrderAgentCatalog.CreatePair("fixture-standard");
         var calculator = standard.Eligible(approval, "S01").Single();
