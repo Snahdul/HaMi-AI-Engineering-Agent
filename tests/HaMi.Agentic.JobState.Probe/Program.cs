@@ -41,6 +41,19 @@ internal static class Program
         if (args.Length == 3 && args[0] == "pair-correction-registry-check")
             return await PersistenceBridgeProbe.VerifyCorrectionRegistryAsync(args[1], args[2]);
 
+        if (args.Length == 1 && args[0] == "autonomous-correction-model-self-test")
+        {
+            AutonomousCorrectionModelProbe.Run();
+            await DevelopmentAiGenerator.SelfTestS02CorrectionAsync();
+            return 0;
+        }
+
+        if (args.Length == 1 && args[0] == "autonomous-correction-budget-self-test")
+        {
+            AutonomousCorrectionBudgetProbe.Run();
+            return 0;
+        }
+
         if (args.Length == 1 && args[0] == "pair-acceptance-profile-self-test")
         {
             PairAcceptanceProfile.SelfTest();
@@ -259,6 +272,7 @@ internal static class Program
             await ProbeTestPlan.RunGroupAsync(ProbeTestPlan.Profile, async () =>
             {
                 PairAcceptanceProfile.SelfTest();
+                AutonomousCorrectionBudgetProbe.Run();
                 await PersistenceBridgeProbe.SelfTestAbandonmentAsync();
             });
         }

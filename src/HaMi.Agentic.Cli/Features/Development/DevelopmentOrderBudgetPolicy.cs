@@ -41,8 +41,9 @@ internal sealed class DevelopmentOrderBudgetPolicy
         // This slice cannot expand it by loading a different budget policy.
         Validate(maximums, new(4, 5, 1800, 2, 2, 2, 2, 1));
         Validate(defaults, maximums);
+        bool autonomous = FailedPairImport.IsAutonomousCorrectionBudget(defaults);
         if (defaults.S01Models == 0 || maximums.S01Models == 0)
-            OrderCheck.Require(defaults == maximums && FailedPairImport.IsCorrectionBudget(defaults),
+            OrderCheck.Require(defaults == maximums && (FailedPairImport.IsCorrectionBudget(defaults) || autonomous),
                 "ORDER_IMPORTED_PREDECESSOR_POLICY");
         int finalSeconds = Read(root, "finalVerificationSeconds");
         OrderCheck.Require(finalSeconds > 0 && finalSeconds <= defaults.Seconds, "ORDER_BUDGET_FINAL_TIME");
@@ -50,6 +51,8 @@ internal sealed class DevelopmentOrderBudgetPolicy
         // This is a separate safety-only envelope, not extra execution time.
         int safetySeconds = Read(root, "safetyReserveSeconds");
         OrderCheck.Require(safetySeconds is > 0 and <= 150, "ORDER_BUDGET_SAFETY_TIME");
+        OrderCheck.Require(!autonomous || finalSeconds == 420 && safetySeconds == 150,
+            "ORDER_AUTONOMOUS_CORRECTION_RESERVE");
         return new(source, DevelopmentJobState.Hash(bytes), defaults, maximums, finalSeconds, safetySeconds);
     }
 
@@ -78,6 +81,8 @@ internal sealed class DevelopmentOrderBudgetPolicy
     internal void ValidateEffective(OrderOperationLimits value)
     {
         Validate(value, Maximums);
+        OrderCheck.Require(!FailedPairImport.IsAutonomousCorrectionBudget(Maximums) || value == Maximums,
+            "ORDER_AUTONOMOUS_CORRECTION_LIMITS");
         OrderCheck.Require(value.Seconds >= FinalVerificationSeconds, "ORDER_BUDGET_FINAL_TIME");
     }
 
@@ -116,7 +121,8 @@ internal sealed class DevelopmentOrderBudgetPolicy
             && value.Seconds > 0 && value.Seconds <= maximum.Seconds
             && value.S01Models >= 0 && value.S01Models <= maximum.S01Models
             && value.S01Guests >= 0 && value.S01Guests <= maximum.S01Guests
-            && (value.S01Models > 0 && value.S01Guests > 0 || FailedPairImport.IsCorrectionBudget(value))
+            && (value.S01Models > 0 && value.S01Guests > 0 || FailedPairImport.IsCorrectionBudget(value)
+                || FailedPairImport.IsAutonomousCorrectionBudget(value))
             && value.S02Models > 0 && value.S02Models <= maximum.S02Models
             && value.S02Guests > 0 && value.S02Guests <= maximum.S02Guests
             && value.FinalGuests == 1 && value.FinalGuests <= maximum.FinalGuests,

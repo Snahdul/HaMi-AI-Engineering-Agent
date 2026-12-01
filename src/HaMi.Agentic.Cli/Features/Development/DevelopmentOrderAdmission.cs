@@ -19,7 +19,7 @@ internal static class DevelopmentOrderAdmission
                 [("S01", "guest"), ("S02", "model"), ("S02", "guest"), ("FINAL", "guest")],
             (OrderWorkflowAction.VerifyCalculator, "S01", "guest") =>
                 [("S02", "model"), ("S02", "guest"), ("FINAL", "guest")],
-            (OrderWorkflowAction.GenerateFormatter, "S02", "model") =>
+            (OrderWorkflowAction.GenerateFormatter or OrderWorkflowAction.CorrectFormatter, "S02", "model") =>
                 [("S02", "guest"), ("FINAL", "guest")],
             (OrderWorkflowAction.VerifyFormatter, "S02", "guest") =>
                 [("FINAL", "guest")],
@@ -48,7 +48,7 @@ internal static class DevelopmentOrderAdmission
             return new(DevelopmentOrderOperationLedger.EncodeBudgetStop(stop), before.StopForBudget(jobId, limits, stop));
         }
 
-        if (soft is not null)
+        if (soft is not null && !FailedPairImport.IsAutonomousCorrectionBudget(limits))
         {
             var stop = new OrderSoftStop(1, request, requiredAfter.ToArray(), soft);
             return new(DevelopmentOrderOperationLedger.EncodeSoftStop(stop), before.StopSoft(jobId, limits, stop));

@@ -36,6 +36,10 @@ internal static class DevelopmentOrderModelReconciliation
         {
             OrderCheck.Require(reservation.Step == "S02" && recovered.AcceptedS01 is null, "ORDER_IMPORTED_S02_RECOVERY");
             imported.Descriptor.RequireEvidence(owner, imported.Source);
+            OrderFormatterCorrection.RequireProtectedReservation(owner, claim, imported, reservation);
+            if (imported.Correction is { } correction)
+                OrderCheck.Require(recovered.KnownFormatterFailure == correction.KnownFailure,
+                    "ORDER_CORRECTION_MODEL_RECOVERY");
         }
         OrderS01Accepted? accepted = reservation.Step == "S02" && imported is null
             ? recovered.AcceptedS01 ?? throw new InvalidOperationException("ORDER_FORMATTER_PREDECESSOR")

@@ -953,7 +953,11 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
                 || id != prefix + sequence.ToString(CultureInfo.InvariantCulture))
                 throw new InvalidOperationException("ORDER_MODEL_DISPATCH_SEQUENCE");
             OrderCheck.Require(accepted is null || imported is null, "ORDER_FORMATTER_PREDECESSOR");
-            imported?.Descriptor.RequireEvidence(this, imported.Source);
+            if (imported is not null)
+            {
+                imported.Descriptor.RequireEvidence(this, imported.Source);
+                OrderFormatterCorrection.RequireProtectedReservation(this, claim, imported, reservation);
+            }
             string inputHash = imported is not null ? OrderCandidateCheckpoint.FormatterInputHash(claim, imported.Descriptor)
                 : accepted is null ? claim.Binding.CalculatorBaselineHash : OrderCandidateCheckpoint.FormatterInputHash(claim, accepted);
             byte[] bytes = OrderStorageJson.Encode(new ModelDispatchReceipt(imported is not null ? 3 : accepted is null ? 1 : 2,
@@ -967,6 +971,9 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
             OrderOperationReservation reservation, OrderImportedModelContext? imported = null)
         {
             OrderCheck.Require(acknowledged.ImportedS01 == imported?.Descriptor, "ORDER_IMPORTED_S02_DISPATCH");
+            if (imported?.Correction is not null)
+                OrderFormatterCorrection.RequirePending(CurrentOrder ?? throw new InvalidOperationException("Order claim missing."),
+                    acknowledged, imported, reservation);
             var accepted = reservation.Step == "S02" && imported is null
                 ? acknowledged.AcceptedS01 ?? throw new InvalidOperationException("ORDER_FORMATTER_PREDECESSOR")
                 : null;

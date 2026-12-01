@@ -67,6 +67,10 @@ internal sealed record OrderBudgetExtensionApproved(
     int Version, string JobId, string ArchiveHash, int PreviousRevision,
     OrderOperationLimits Limits, string ApprovalHash, long ObservedUtcTicks);
 
+// Derived from the original events when a second model is reserved; not a new journal event.
+internal sealed record OrderFormatterAttempt(OrderOperationReservation Reservation,
+    OrderCandidateCheckpoint Candidate, OrderOperationCompletion Completion);
+
 internal sealed record DevelopmentOrderOperationLedger(
     int Sequence = 0, int S01Models = 0, int S01Guests = 0,
     int S02Models = 0, int S02Guests = 0, int FinalGuests = 0,
@@ -79,7 +83,8 @@ internal sealed record DevelopmentOrderOperationLedger(
     OrderOperationReservation? LatestModelReservation = null, OrderOperationCompletion? LatestModelCompletion = null,
     OrderSoftStop? SoftStop = null, OrderS01Accepted? AcceptedS01 = null, OrderS02Accepted? AcceptedS02 = null,
     OrderAccepted? AcceptedOrder = null, OrderImportedS01? ImportedS01 = null,
-    OrderImportedPairAccepted? AcceptedImportedPair = null, OrderKnownFormatterFailure? KnownFormatterFailure = null)
+    OrderImportedPairAccepted? AcceptedImportedPair = null, OrderKnownFormatterFailure? KnownFormatterFailure = null,
+    OrderFormatterAttempt? FirstFormatterAttempt = null, OrderKnownFormatterFailure? CorrectionFailure = null)
 {
     internal int Models => S01Models + S02Models;
     internal int Guests => S01Guests + S02Guests + FinalGuests;
@@ -111,7 +116,8 @@ internal sealed record DevelopmentOrderOperationLedger(
     {
         var limits = CurrentLimits ?? throw new InvalidOperationException("Order budget missing.");
         imported.RequireBinding(claim);
-        OrderCheck.Require(FailedPairImport.IsCorrectionBudget(limits) && ArchiveHash == claim.ArchiveHash
+        OrderCheck.Require((FailedPairImport.IsCorrectionBudget(limits) || FailedPairImport.IsAutonomousCorrectionBudget(limits))
+            && ArchiveHash == claim.ArchiveHash
             && PolicyHash == claim.Binding.PolicyHash && FinalReserveSeconds == 420
             && StartedUtcTicks > 0 && this == new DevelopmentOrderOperationLedger(
                 StartedUtcTicks: StartedUtcTicks, LastUtcTicks: StartedUtcTicks, CurrentLimits: limits,
@@ -161,10 +167,12 @@ internal sealed record DevelopmentOrderOperationLedger(
     // eligible operation that cannot fit may produce the durable stop event.
     internal string? BudgetDenial(string jobId, OrderOperationLimits limits, OrderOperationReservation reservation)
     {
-        // S02 introduces a known-failure review boundary; S03 must explicitly
-        // admit a correction. No existing reservation path may bypass it.
-        OrderCheck.Require(KnownFormatterFailure is null, "ORDER_KNOWN_FAILURE_REVIEW_REQUIRED");
-        if (FailedPairImport.IsCorrectionBudget(limits))
+        bool autonomous = FailedPairImport.IsAutonomousCorrectionBudget(limits);
+        // Historical profiles retain their known-failure review boundary.
+        OrderCheck.Require(autonomous || KnownFormatterFailure is null, "ORDER_KNOWN_FAILURE_REVIEW_REQUIRED");
+        if (autonomous)
+            RequireAutonomousReservation(jobId, limits, reservation);
+        else if (FailedPairImport.IsCorrectionBudget(limits))
             OrderCheck.Require(CurrentLimits == limits && ImportedS01 is { } imported
                 && imported.JobId == jobId && imported.ArchiveHash == ArchiveHash
                 && AcceptedS01 is null && AcceptedS02 is null && S01Models == 0 && S01Guests == 0
@@ -216,6 +224,64 @@ internal sealed record DevelopmentOrderOperationLedger(
         return fits ? null : "count";
     }
 
+    // Pure admission only. A host must still replay, verify protected evidence,
+    // obtain current authority and persist the fresh reservation before dispatch.
+    private void RequireAutonomousReservation(string jobId, OrderOperationLimits limits,
+        OrderOperationReservation request)
+    {
+        OrderCheck.Require(Pending is null, "ORDER_OPERATION_PENDING");
+        OrderCheck.Require(CurrentLimits == limits && ImportedS01 is { } imported
+            && imported.JobId == jobId && imported.ArchiveHash == ArchiveHash
+            && AcceptedS01 is null && AcceptedS02 is null && AcceptedOrder is null
+            && S01Models == 0 && S01Guests == 0 && FinalGuests == 0
+            && CorrectionFailure is null,
+            "ORDER_AUTONOMOUS_RESERVATION_STATE");
+        if (AcceptedImportedPair is { } pair)
+        {
+            int attempts = FirstFormatterAttempt is null ? 1 : 2;
+            OrderCheck.Require(request is { Step: "FINAL", Kind: "guest", ReservedSeconds: 420 }
+                && Sequence == 2 * attempts && S02Models == attempts && S02Guests == attempts
+                && ReservedSeconds == 510 * attempts && LatestGuestOutcome == pair.FormatterGuest
+                && LatestCandidate == pair.Candidate && LastOutcome == "succeeded", "ORDER_AUTONOMOUS_FINAL_STAGE");
+            return;
+        }
+        OrderCheck.Require(LatestGuestOutcome is null, "ORDER_AUTONOMOUS_RESERVATION_STATE");
+        bool model = request is { Step: "S02", Kind: "model", ReservedSeconds: 90 };
+        bool guest = request is { Step: "S02", Kind: "guest", ReservedSeconds: 420 };
+        bool GeneratedAt(int sequence) => LatestCandidate is { Step: "S02", Quality: "Generated" } candidate
+            && candidate.ArchiveHash == ArchiveHash && candidate.OperationId == OperationId(jobId, sequence)
+            && LatestModelReservation?.OperationId == candidate.OperationId
+            && LatestModelCompletion is { Outcome: "succeeded" } completed
+            && completed.OperationId == candidate.OperationId;
+        bool KnownAtFirstGuest() => KnownFormatterFailure is { Version: 2 } known
+            && known.Diagnostic == OrderFormatterDiagnostic.CultureMinus
+            && known.Feedback == OrderFormatterDiagnostic.CultureFeedback
+            && known.ExitCode == 1 && known.Failure.Kind == GuestFailureKind.ExecutionNonzero
+            && known.Failure.ArchiveHash == ArchiveHash
+            && known.Failure.Reservation is { Step: "S02", Kind: "guest", ReservedSeconds: 420 } failed
+            && failed.OperationId == OperationId(jobId, 2)
+            && known.Failure.RunId == DevelopmentOrderGuestReconciliation.RunId(failed)
+            && OrderCheck.Hash(known.Failure.ReportHash);
+        bool eligible = Sequence switch
+        {
+            0 => model && S02Models == 0 && S02Guests == 0 && ReservedSeconds == 0
+                && KnownFormatterFailure is null && LatestCandidate is null && LatestModelCompletion is null,
+            1 => guest && S02Models == 1 && S02Guests == 0 && ReservedSeconds == 90
+                && KnownFormatterFailure is null && GeneratedAt(1) && LastOutcome == "succeeded",
+            2 => model && S02Models == 1 && S02Guests == 1 && ReservedSeconds == 510
+                && GeneratedAt(1) && KnownAtFirstGuest() && KnownFormatterFailure is { } known
+                && known.CandidateHash == LatestCandidate?.ArtifactHash && LastOutcome == "failed"
+                && LastEvidenceHash == DevelopmentJobState.Hash(Encoding.UTF8.GetBytes(known.Encode())),
+            3 => guest && S02Models == 2 && S02Guests == 1 && ReservedSeconds == 600
+                && KnownAtFirstGuest() && GeneratedAt(3) && LastOutcome == "succeeded"
+                && KnownFormatterFailure is { } priorFailure && LatestCandidate is { } corrected
+                && !OrderRepairCriteria.IsPreviouslyRejectedFormatter(priorFailure, corrected.ArtifactHash)
+                && LatestModelCompletion?.EvidenceHash == LastEvidenceHash,
+            _ => false
+        };
+        OrderCheck.Require(eligible, "ORDER_AUTONOMOUS_RESERVATION_STAGE");
+    }
+
     internal DevelopmentOrderOperationLedger Reserve(string jobId, OrderOperationLimits limits,
         OrderOperationReservation reservation)
     {
@@ -231,12 +297,22 @@ internal sealed record DevelopmentOrderOperationLedger(
             ("FINAL", "guest") => this with { FinalGuests = FinalGuests + 1 },
             _ => throw new InvalidOperationException("ORDER_OPERATION_KIND")
         };
+        OrderFormatterAttempt? first = FirstFormatterAttempt;
+        if (FailedPairImport.IsAutonomousCorrectionBudget(limits) && Sequence == 2
+            && reservation is { Step: "S02", Kind: "model" })
+        {
+            OrderCheck.Require(first is null, "ORDER_CORRECTION_FIRST_HISTORY");
+            first = new(LatestModelReservation ?? throw new InvalidOperationException("First model missing."),
+                LatestCandidate ?? throw new InvalidOperationException("First candidate missing."),
+                LatestModelCompletion ?? throw new InvalidOperationException("First completion missing."));
+        }
         return charged with
         {
             Sequence = checked(Sequence + 1),
             ReservedSeconds = checked(ReservedSeconds + reservation.ReservedSeconds),
             Pending = reservation,
-            LastUtcTicks = reservation.ObservedUtcTicks
+            LastUtcTicks = reservation.ObservedUtcTicks,
+            FirstFormatterAttempt = first
         };
     }
 
@@ -251,6 +327,19 @@ internal sealed record DevelopmentOrderOperationLedger(
             "ORDER_SOFT_STOP_PLAN");
         var plan = new[] { new OrderRequiredOperation(request.Step, request.Kind, request.ReservedSeconds) }
             .Concat(requiredAfter!).ToArray();
+        string? remainingDenial = RemainingWorkDenial(limits, request.ObservedUtcTicks, plan);
+        return hardDenial ?? remainingDenial;
+    }
+
+    // Estimate mandatory remaining work against the same persisted charge,
+    // elapsed wall time and shared counts. This is not dispatch authority.
+    // The supervisor still reserves through ReserveWithRequiredWork.
+    internal string? RemainingWorkDenial(OrderOperationLimits limits, long now,
+        IReadOnlyList<OrderRequiredOperation> plan)
+    {
+        OrderCheck.Require(plan.Count is > 0 && plan.Count <= OrderCandidateCheckpoint.MaxSequence,
+            "ORDER_SOFT_STOP_PLAN");
+        TimeSpan remaining = Remaining(limits, now);
         int lastRank = -1;
         foreach (var item in plan)
         {
@@ -269,11 +358,9 @@ internal sealed record DevelopmentOrderOperationLedger(
         OrderCheck.Require(plan.Count(x => x.Step == "FINAL") == 1
             && plan[^1].Step == "FINAL" && plan[^1].Seconds >= FinalReserveSeconds,
             "ORDER_SOFT_STOP_FINAL");
-        if (hardDenial is not null)
-            return hardDenial;
         long seconds = plan.Sum(x => (long)x.Seconds);
         if (seconds > limits.Seconds - ReservedSeconds
-            || seconds * TimeSpan.TicksPerSecond > Remaining(limits, request.ObservedUtcTicks).Ticks)
+            || seconds * TimeSpan.TicksPerSecond > remaining.Ticks)
             return "time";
         int Count(string step, string kind) => plan.Count(x => x.Step == step && x.Kind == kind);
         if (S01Models + Count("S01", "model") > limits.S01Models
@@ -293,7 +380,12 @@ internal sealed record DevelopmentOrderOperationLedger(
     internal DevelopmentOrderOperationLedger ReserveWithRequiredWork(string jobId, OrderOperationLimits limits,
         OrderOperationReservation request, IReadOnlyList<OrderRequiredOperation> requiredAfter)
     {
-        OrderCheck.Require(SoftStopDenial(jobId, limits, request, requiredAfter) is null, "ORDER_SOFT_STOP_REQUIRED_WORK");
+        string? forecast = SoftStopDenial(jobId, limits, request, requiredAfter);
+        // The new profile can persist useful partial work. Reserve still
+        // enforces the current budget, FINAL reserve and all hard boundaries.
+        // Older profiles retain their mandatory full-work admission rule.
+        OrderCheck.Require(FailedPairImport.IsAutonomousCorrectionBudget(limits) || forecast is null,
+            "ORDER_SOFT_STOP_REQUIRED_WORK");
         return Reserve(jobId, limits, request);
     }
 
@@ -428,7 +520,24 @@ internal sealed record DevelopmentOrderOperationLedger(
         var candidate = LatestCandidate ?? throw new InvalidOperationException("ORDER_KNOWN_FAILURE_CANDIDATE");
         int candidateSequence = candidate.ValidateBinding(claim);
         candidate.RequireFormatterInput(claim, imported);
-        OrderCheck.Require(CurrentLimits is { } limits && FailedPairImport.IsCorrectionBudget(limits)
+        if (Sequence == 4 && CurrentLimits is { } autonomous && FailedPairImport.IsAutonomousCorrectionBudget(autonomous))
+        {
+            OrderCheck.Require(ArchiveHash == claim.ArchiveHash && PolicyHash == claim.Binding.PolicyHash
+                && candidateSequence == 3 && S02Models == 2 && S02Guests == 2 && S01Models == 0 && S01Guests == 0
+                && FinalGuests == 0 && ReservedSeconds == 1020 && FirstFormatterAttempt is not null
+                && KnownFormatterFailure is not null && CorrectionFailure is null && LatestGuestOutcome is null
+                && reservation.OperationId == OperationId(claim.JobId, Sequence)
+                && LatestModelReservation?.OperationId == candidate.OperationId
+                && LatestModelCompletion is { Outcome: "succeeded" } corrected && corrected.OperationId == candidate.OperationId
+                && AcceptedS01 is null && AcceptedS02 is null && AcceptedImportedPair is null && AcceptedOrder is null
+                && BudgetStop is null && SoftStop is null, "ORDER_CORRECTION_FAILURE_STATE");
+            known.Validate(claim, reservation, candidate);
+            string correctionHash = DevelopmentJobState.Hash(Encoding.UTF8.GetBytes(known.Encode()));
+            return Settle(new(2, reservation.OperationId, correctionHash, "failed", known.Failure.ObservedUtcTicks))
+                with { CorrectionFailure = known };
+        }
+        OrderCheck.Require(CurrentLimits is { } limits
+            && (FailedPairImport.IsCorrectionBudget(limits) || FailedPairImport.IsAutonomousCorrectionBudget(limits))
             && ArchiveHash == claim.ArchiveHash && PolicyHash == claim.Binding.PolicyHash
             && Sequence == 2 && candidateSequence == 1 && Models == 1 && Guests == 1
             && S02Models == 1 && S02Guests == 1 && FinalGuests == 0 && ReservedSeconds == 510

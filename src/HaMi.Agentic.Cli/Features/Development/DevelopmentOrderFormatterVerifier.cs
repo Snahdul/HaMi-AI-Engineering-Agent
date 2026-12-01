@@ -236,7 +236,8 @@ internal static class DevelopmentOrderFormatterVerifier
         var claim = owner.CurrentOrder ?? throw new InvalidOperationException("Order claim missing.");
         baseline.RequireBinding(claim.Binding);
         OrderCheck.Require(importedLedger.ImportedS01 == context.Descriptor
-            && DevelopmentOrderWorkflow.Select(claim, importedLedger) == OrderWorkflowAction.GenerateFormatter,
+            && DevelopmentOrderWorkflow.Select(claim, importedLedger) == (context.Correction is null
+                ? OrderWorkflowAction.GenerateFormatter : OrderWorkflowAction.CorrectFormatter),
             "ORDER_IMPORTED_FORMATTER_ORIGIN");
         context.Descriptor.RequireEvidence(owner, context.Source);
         var observed = DevelopmentOrderModelReconciliation.Observe(owner, completedModel, context);

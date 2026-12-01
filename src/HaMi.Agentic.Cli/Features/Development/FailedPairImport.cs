@@ -23,6 +23,19 @@ internal sealed record FailedPairImport(int Version, string SuccessorJob, string
             S02Models: 1, S02Guests: 1, FinalGuests: 1, Seconds: >= MinimumSeconds and <= 1800
         };
 
+    // New successor profile only; never reinterpret an archived #75 policy.
+    internal static bool IsAutonomousCorrectionBudget(OrderOperationLimits limits) =>
+        limits is
+        {
+            Models: 2, Guests: 3, S01Models: 0, S01Guests: 0,
+            S02Models: 2, S02Guests: 2, FinalGuests: 1, Seconds: 1800
+        };
+
+    internal static DevelopmentOrderBudgetPolicy ReviewedAutonomousPolicy() =>
+        DevelopmentOrderBudgetPolicy.Parse(Encoding.UTF8.GetBytes("""
+            {"version":2,"defaults":{"modelCalls":2,"sandboxRuns":3,"elapsedSeconds":1800,"s01ModelCalls":0,"s01SandboxRuns":0,"s02ModelCalls":2,"s02SandboxRuns":2,"finalSandboxRuns":1},"maximums":{"modelCalls":2,"sandboxRuns":3,"elapsedSeconds":1800,"s01ModelCalls":0,"s01SandboxRuns":0,"s02ModelCalls":2,"s02SandboxRuns":2,"finalSandboxRuns":1},"finalVerificationSeconds":420,"safetyReserveSeconds":150}
+            """));
+
     internal static DevelopmentOrderBudgetPolicy ReviewedPolicy()
     {
         var correctionPolicy = DevelopmentOrderBudgetPolicy.Parse(Encoding.UTF8.GetBytes("""
@@ -109,4 +122,4 @@ internal sealed record OrderImportedS01(int Version, string JobId, string Archiv
 // the journal stores only the immutable descriptor and its evidence digest.
 // The diagnostic harness is opt-in; its exact bytes are bound by the snapshot.
 internal sealed record OrderImportedModelContext(OrderImportedS01 Descriptor, FailedPairHandover Source,
-    bool UseFormatterDiagnostic = false);
+    bool UseFormatterDiagnostic = false, OrderFormatterCorrection? Correction = null);
