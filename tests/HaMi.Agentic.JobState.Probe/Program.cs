@@ -372,6 +372,13 @@ internal static class Program
                 await PersistenceBridgeProbe.SelfTestAbandonmentAsync();
                 await PersistenceBridgeProbe.SelfTestSelectionJournalAsync();
                 await PersistenceBridgeProbe.SelfTestSelectionPairAsync();
+                // The normal CI checkout is complete and starts at the repository root.
+                // Keep the status tests in the existing profile group, not a second workflow.
+                string repo = Directory.GetCurrentDirectory();
+                await OrderStatusAuthorityTests.SelfTestAsync(repo);
+                await PersistenceBridgeProbe.SelfTestStatusSelectionJournalAsync(repo);
+                await OrderStatusVerifierTests.SelfTestAsync(repo);
+                await PersistenceBridgeProbe.SelfTestStatusExecutionAsync(repo);
             });
         }
         if (ProbeTestPlan.Includes(selected, ProbeTestPlan.Ownership))
