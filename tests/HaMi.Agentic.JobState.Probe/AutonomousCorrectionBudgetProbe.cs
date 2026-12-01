@@ -43,8 +43,14 @@ internal static class AutonomousCorrectionBudgetProbe
         Require((ledger with { S02Models = 2 }).RemainingWorkDenial(expected, start, correction) == "count");
         Require((ledger with { FinalGuests = 1 }).RemainingWorkDenial(expected, start, correction) == "count");
         var request = new OrderOperationReservation(4, "offline-budget:3", "S02", "model", 90, At(870), null);
-        var pendingModel = ledger with { Sequence = 3, S02Models = 2, ReservedSeconds = 600,
-            LastUtcTicks = At(870), Pending = request };
+        var pendingModel = ledger with
+        {
+            Sequence = 3,
+            S02Models = 2,
+            ReservedSeconds = 600,
+            LastUtcTicks = At(870),
+            Pending = request
+        };
         Require(pendingModel.DispatchAllowance(expected, request.OperationId, At(870)) == TimeSpan.FromSeconds(90));
         Require(pendingModel.DispatchAllowance(expected, request.OperationId, At(901)) == TimeSpan.FromSeconds(59));
         Reject(() => pendingModel.DispatchAllowance(expected, request.OperationId, At(960)));

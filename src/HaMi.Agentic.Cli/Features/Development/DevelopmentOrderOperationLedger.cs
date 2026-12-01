@@ -534,7 +534,8 @@ internal sealed record DevelopmentOrderOperationLedger(
             known.Validate(claim, reservation, candidate);
             string correctionHash = DevelopmentJobState.Hash(Encoding.UTF8.GetBytes(known.Encode()));
             return Settle(new(2, reservation.OperationId, correctionHash, "failed", known.Failure.ObservedUtcTicks))
-                with { CorrectionFailure = known };
+                with
+            { CorrectionFailure = known };
         }
         OrderCheck.Require(CurrentLimits is { } limits
             && (FailedPairImport.IsCorrectionBudget(limits) || FailedPairImport.IsAutonomousCorrectionBudget(limits))
@@ -550,7 +551,8 @@ internal sealed record DevelopmentOrderOperationLedger(
         known.Validate(claim, reservation, candidate);
         string evidenceHash = DevelopmentJobState.Hash(Encoding.UTF8.GetBytes(known.Encode()));
         return Settle(new(2, reservation.OperationId, evidenceHash, "failed", known.Failure.ObservedUtcTicks))
-            with { KnownFormatterFailure = known };
+            with
+        { KnownFormatterFailure = known };
     }
 
     // Pure event fold: never reads files, performs verification or dispatches.

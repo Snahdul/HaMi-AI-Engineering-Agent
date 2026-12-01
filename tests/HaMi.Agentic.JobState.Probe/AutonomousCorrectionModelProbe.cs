@@ -85,8 +85,12 @@ internal static class AutonomousCorrectionModelProbe
         var pendingGuest = DevelopmentOrderAdmission.Decide(claim, completed, guest, ImportedPairVerification.RequiredAfter("S02", "guest")).Ledger;
         OrderCheck.Require(DevelopmentOrderWorkflow.Select(claim, pendingGuest) == OrderWorkflowAction.ReconcilePending,
             "ORDER_CORRECTION_FIXTURE_GUEST_PENDING");
-        var failedAgain = known with { CandidateHash = corrected.ArtifactHash, Failure = known.Failure with
-            { Reservation = guest, RunId = DevelopmentOrderGuestReconciliation.RunId(guest) } };
+        var failedAgain = known with
+        {
+            CandidateHash = corrected.ArtifactHash,
+            Failure = known.Failure with
+            { Reservation = guest, RunId = DevelopmentOrderGuestReconciliation.RunId(guest) }
+        };
         var stopped = pendingGuest.CompleteKnownFormatterFailure(claim, failedAgain);
         OrderCheck.Require(DevelopmentOrderWorkflow.Select(claim, stopped) == OrderWorkflowAction.ReviewKnownFormatterFailure
             && stopped.ReservedSeconds == 1020, "ORDER_CORRECTION_FIXTURE_SECOND_FAILURE");

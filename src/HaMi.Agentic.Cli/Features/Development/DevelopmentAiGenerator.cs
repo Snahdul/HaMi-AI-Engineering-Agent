@@ -357,8 +357,13 @@ internal sealed class DevelopmentAiGenerator(IChatClient client, string model, b
         using var fake = new ScriptedChatClient("""{"source":"class PairFormatter {}"}""");
         var generator = new DevelopmentAiGenerator(fake, "fixture-model", requireNativeResponse: false);
         string source = await generator.GenerateS02CorrectionAsync(baseline, calculator, failed, feedback, CancellationToken.None);
-        string inputs = JsonSerializer.Serialize(new { formatterBaseline = baseline, acceptedCalculator = calculator,
-            failedFormatter = failed, feedback });
+        string inputs = JsonSerializer.Serialize(new
+        {
+            formatterBaseline = baseline,
+            acceptedCalculator = calculator,
+            failedFormatter = failed,
+            feedback
+        });
         OrderCheck.Require(source == "class PairFormatter {}" && fake.Calls == 1 && fake.UserText is not null
             && fake.UserText.EndsWith(JsonSerializer.Serialize(inputs), StringComparison.Ordinal)
             && !fake.UserText.Contains("\nsystem:\n", StringComparison.Ordinal)

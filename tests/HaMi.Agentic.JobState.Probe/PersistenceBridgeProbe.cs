@@ -5707,7 +5707,8 @@ internal static partial class PersistenceBridgeProbe
                     if (previous.Stage == 17 && decision.Ledger.Pending is not null)
                         return previous with
                         {
-                            Stage = 9, Ledger = decision.Ledger,
+                            Stage = 9,
+                            Ledger = decision.Ledger,
                             FirstFormatterInput = previous.FormatterInputState,
                             FirstFormatterModel = previous.FormatterModel,
                             FormatterInputState = previous.Ledger,
