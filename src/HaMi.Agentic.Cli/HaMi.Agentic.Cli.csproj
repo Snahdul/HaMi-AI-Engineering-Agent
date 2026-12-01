@@ -8,6 +8,8 @@
     <EmbeddedResource Include="../../prompts/development/OrderS02Formatter.prompty" LogicalName="HaMi.DevelopmentOrder.S02Prompt" />
     <EmbeddedResource Include="../../prompts/development/OrderS02FormatterCorrection.prompty" LogicalName="HaMi.DevelopmentOrder.S02CorrectionPrompt" />
     <EmbeddedResource Include="../../prompts/development/OrderAgentSelection.prompty" LogicalName="HaMi.DevelopmentOrder.AgentSelectionPrompt" />
+    <EmbeddedResource Include="../../prompts/development/OrderStatusProjection.prompty" LogicalName="HaMi.DevelopmentOrder.StatusProjectionPrompt" />
+    <EmbeddedResource Include="../../prompts/development/OrderStatusFormatter.prompty" LogicalName="HaMi.DevelopmentOrder.StatusFormatterPrompt" />
   </ItemGroup>
   <ItemGroup>
     <Compile Include="../../samples/DevelopmentOrder/Verifiers/PairCalculatorVerifier.cs" Link="Features/Development/PairCalculatorVerifier.cs" />

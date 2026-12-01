@@ -67,6 +67,23 @@ internal sealed class OrderAgentCatalog
         ]);
     }
 
+    internal static OrderAgentCatalog CreateStatus(string reviewedModel) => new(OrderStatusSpecialists.Entries(reviewedModel));
+
+    // Separate status profile until a live approval is reviewed. Require the
+    // exact canonical snapshot, not merely a matching claimed competence.
+    internal OrderAgentCatalogEntry[] EligibleStatus(DevelopmentOrder order, string stepId, string reviewedModel)
+    {
+        OrderCheck.Require(order.Document.GetProperty("contractId").GetString() == OrderStatusContract.Id
+            && order.Document.GetProperty("issueNumber").GetInt32() == OrderStatusContract.Issue
+            && stepId is "S01" or "S02", "ORDER_STATUS_CATALOG_STEP");
+        OrderCheck.Require(Sha256 == CreateStatus(reviewedModel).Sha256, "ORDER_STATUS_CATALOG_BINDING");
+        var step = order.Document.GetProperty("steps").EnumerateArray().Single(s => s.GetProperty("id").GetString() == stepId);
+        string[] required = step.GetProperty("competencies").EnumerateArray().Select(c => c.GetString()!).ToArray();
+        return entries.Where(e => e.Profile.Enabled && e.Role == stepId
+            && required.All(c => e.Profile.Competencies.Contains(c, StringComparer.Ordinal)))
+            .Select(Copy).ToArray();
+    }
+
     // Role compatibility is explicit and independent of generic competence.
     // No dispatch, no retry and no authorization are implied by eligibility.
     internal OrderAgentCatalogEntry[] Eligible(DevelopmentOrderApproval approval, string stepId, bool correction = false)

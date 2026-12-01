@@ -129,6 +129,59 @@ internal sealed class DevelopmentAiGenerator(IChatClient client, string model, b
         }, DevelopmentJobState.MaxBytes));
     }
 
+    // New #83-only configuration identity. Do not change any historical Pair
+    // digest or its meaning. The specialization changes the actual system text.
+    internal static string StatusConfigurationHash(string specialistId, string model)
+    {
+        OrderCheck.Require(OrderCheck.Text(model, 100), "ORDER_STATUS_MODEL");
+        var specialist = OrderStatusSpecialists.Require(specialistId);
+        return DevelopmentJobState.Hash(OrderStorageJson.Encode(new
+        {
+            Version = 1,
+            Provider = "openai",
+            Model = model,
+            specialist.Id,
+            PromptHash = specialist.Template.Sha256,
+            specialist.Focus,
+            MaxOutputTokens = S01MaxTokens,
+            MaxRetries = 0,
+            Store = false,
+            Background = false,
+            Tools = false,
+            SchemaName = "hami_order_status_source",
+            Schema = SourceSchema
+        }, DevelopmentJobState.MaxBytes));
+    }
+
+    // Still an offline transport test. A future live path must bind the accepted
+    // predecessor bytes and acknowledged reservation before invoking generation.
+    internal Task<string> GenerateStatusOfflineAsync(DevelopmentOrder order, string stepId,
+        OrderAgentCatalog catalog, OrderAgentIdentity agent, string? acceptedProjection,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        OrderCheck.Require(client is ScriptedChatClient && !requireNativeResponse, "ORDER_STATUS_OFFLINE_ONLY");
+        OrderCheck.Require(catalog.EligibleStatus(order, stepId, model).Any(e => e.Profile.Identity == agent),
+            "ORDER_STATUS_ASSIGNMENT");
+        OrderCheck.Require(stepId == "S01" ? acceptedProjection is null
+            : !string.IsNullOrWhiteSpace(acceptedProjection)
+                && Utf8StatusByteCount(acceptedProjection) <= OrderCandidateCheckpoint.MaxBytes,
+            "ORDER_STATUS_PREDECESSOR");
+        var specialist = OrderStatusSpecialists.Require(agent.Id);
+        var step = order.Document.GetProperty("steps").EnumerateArray().Single(s => s.GetProperty("id").GetString() == stepId);
+        string input = JsonSerializer.Serialize(new
+        {
+            orderHash = order.Sha256,
+            objective = step.GetProperty("objective"),
+            acceptedProjection
+        });
+        CodingPrompt prompt = specialist.Template.RenderJsonInput("inputs", input);
+        return GenerateReservedSourceAsync(prompt with { System = prompt.System + "\nSpecialization: " + specialist.Focus },
+            "hami_order_status_source", cancellationToken);
+    }
+
+    private static int Utf8StatusByteCount(string source) => new UTF8Encoding(false, true).GetByteCount(source);
+
     // The host chooses the model from the verified assignment. The reserved
     // dispatch supplies its existing deadline; no independent retry or timer.
     internal Task<string> GenerateS01Async(string baseline, CancellationToken cancellationToken)
