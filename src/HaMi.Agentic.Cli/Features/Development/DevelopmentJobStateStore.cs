@@ -1290,9 +1290,14 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
             return GuestReportPath(sequence);
         }
 
-        private static void ValidateGuestReportBytes(OrderGuestOutcome outcome, byte[] bytes)
+        private void ValidateGuestReportBytes(OrderGuestOutcome outcome, byte[] bytes)
         {
+            var claim = CurrentOrder ?? throw new InvalidOperationException("Order claim missing.");
+            bool status = claim.Binding.IssueNumber == OrderStatusContract.Issue;
+            if (status)
+                OrderStatusAuthority.RequireIdentity(claim.Binding);
             OrderCheck.Require(DevelopmentOrderGuestReconciliation.IsSuccessfulReport(outcome.Reservation, bytes)
+                && DevelopmentOrderGuestReconciliation.IsStatusReport(outcome.Reservation, bytes) == status
                 && DevelopmentJobState.Hash(bytes) == outcome.ReportHash, "ORDER_GUEST_REPORT_BYTES");
         }
 

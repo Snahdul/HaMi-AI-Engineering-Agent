@@ -171,6 +171,7 @@ internal static class DevelopmentOrderModelDispatch
         using var deadline = DevelopmentOrderDispatchDeadline.Start(acknowledged, reservation, cancellationToken);
         var archive = owner.RequireArchivedOrder();
         DevelopmentOrderClaim claim = owner.CurrentOrder ?? throw new InvalidOperationException("Order claim missing.");
+        OrderCheck.Require(claim.Binding.IssueNumber != OrderStatusContract.Issue, "ORDER_STATUS_DISPATCH_CONTEXT");
         bool formatter = accepted is not null || imported is not null;
         string step = formatter ? "S02" : "S01";
         string baselineHash = formatter ? claim.Binding.FormatterBaselineHash : claim.Binding.CalculatorBaselineHash;

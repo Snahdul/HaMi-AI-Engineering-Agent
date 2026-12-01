@@ -138,6 +138,8 @@ internal static class DevelopmentSandboxRunner
         OrderPairHistory? pairHistory = null, OrderPairObservation? pairObservation = null,
         ImportedGuestVerificationContext? imported = null)
     {
+        OrderCheck.Require(owner.CurrentOrder?.Binding.IssueNumber != OrderStatusContract.Issue,
+            "ORDER_STATUS_GUEST_CONTEXT");
         OrderCheck.Require((acknowledged.ImportedS01 is null) == (imported is null)
             && (imported is null || completedCalculatorModel is null && completedFormatterModel is null
                 && acceptedCalculatorLedger is null && formatterInputs is null && pairHistory is null && pairObservation is null),
