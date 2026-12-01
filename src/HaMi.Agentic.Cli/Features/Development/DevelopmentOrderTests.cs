@@ -9,6 +9,7 @@ internal static class DevelopmentOrderTests
     internal static void SelfTest(string repo)
     {
         DevelopmentOrderSchemaTests.SelfTest();
+        OrderStatusContractTests.SelfTest(repo);
         DevelopmentOrderCalculatorVerifier.SelfTest();
         DevelopmentOrderFormatterVerifier.SelfTest();
         string plan = File.ReadAllText(Path.Combine(repo, "samples/DevelopmentOrder/pair-order.json"))
