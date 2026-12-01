@@ -10,6 +10,16 @@ internal static class Program
 
     private static async Task<int> Main(string[] args)
     {
+        if (args.Length == 4 && args[0] == "execution-status-profile")
+        {
+            await PersistenceBridgeProbe.InspectStatusProfileAsync(Path.GetFullPath(args[1]), args[2], Path.GetFullPath(args[3]));
+            return 0;
+        }
+
+        if (args.Length == 6 && args[0] == "execution-status-start"
+            || args.Length == 7 && args[0] == "execution-status-resume")
+            return await PersistenceBridgeProbe.RunStatusAcceptanceAsync(args);
+
         if (args.Length == 2 && args[0] == "execution-status-execution-self-test")
         {
             await PersistenceBridgeProbe.SelfTestStatusExecutionAsync(Path.GetFullPath(args[1]));

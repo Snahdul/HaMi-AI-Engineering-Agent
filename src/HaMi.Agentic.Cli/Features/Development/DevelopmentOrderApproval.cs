@@ -55,6 +55,23 @@ internal sealed class DevelopmentOrderApproval
     internal static DevelopmentOrderApproval ObserveStatus(OrderIssueObservation issue, OrderStatusAuthority status) =>
         ObserveCore(issue, status.Profile, status.Policy, status);
 
+    // Current authority is still independently re-observed before every
+    // effect. Only the original historical observation supplies the replay
+    // timestamp, so an already accepted assignment does not become invalid.
+    internal static DevelopmentOrderApproval RestoreStatus(DevelopmentOrderApproval current, DevelopmentOrderArchive archive)
+    {
+        OrderStatusAuthority.RequireIdentity(current.Binding);
+        OrderCheck.Require(current.BudgetPolicy.StatusProfile && current.Binding == archive.Binding
+            && current.Order.Plan == archive.Plan && current.Comment == archive.Comment
+            && current.Title == archive.Title && current.BudgetPolicy.Source == archive.BudgetPolicy
+            && current.EffectiveLimits == archive.EffectiveLimits && current.ObservedAt >= archive.ObservedAt,
+            "ORDER_STATUS_REENTRY_AUTHORITY");
+        var restored = new DevelopmentOrderApproval(current.Order, current.Binding, current.Title,
+            archive.ObservedAt, current.Comment, current.BudgetPolicy, current.EffectiveLimits);
+        OrderCheck.Require(DevelopmentOrderArchive.From(restored) == archive, "ORDER_STATUS_REENTRY_ARCHIVE");
+        return restored;
+    }
+
     private static DevelopmentOrderApproval ObserveCore(OrderIssueObservation issue, OrderReviewedProfile profile,
         DevelopmentOrderBudgetPolicy budgetPolicy, OrderStatusAuthority? status)
     {

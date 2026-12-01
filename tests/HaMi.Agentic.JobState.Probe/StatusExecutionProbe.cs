@@ -25,27 +25,31 @@ internal static partial class PersistenceBridgeProbe
 
     private static OrderStatusVerificationContext StatusContext(DevelopmentJobStateStore.Lease owner,
         DevelopmentOrderApproval approval, OrderAgentCatalog catalog, BridgeState view,
-        DevelopmentOrderOperationLedger before, string step)
+        DevelopmentOrderOperationLedger before, string step,
+        Func<DevelopmentJobStateStore.Lease, DevelopmentOrderOperationLedger, OrderGuestOutcome>? observer = null)
     {
+        observer ??= ObserveStatusFixture;
         OrderStatusStepHistory? first = null;
         OrderStatusStepHistory? second = null;
         if (step is "S02" or "FINAL")
         {
             var guest = StatusView(view.CalculatorGuest);
             first = new(StatusView(view.CalculatorModel), guest,
-                StatusView(view.SelectionCalculatorAcceptance), ObserveStatusFixture(owner, guest));
+                StatusView(view.SelectionCalculatorAcceptance), observer(owner, guest));
         }
         if (step == "FINAL")
         {
             var guest = StatusView(view.FormatterGuest);
             second = new(StatusView(view.FormatterModel), guest,
-                StatusView(view.PairAcceptance), ObserveStatusFixture(owner, guest));
+                StatusView(view.PairAcceptance), observer(owner, guest));
         }
         return new(approval, catalog, before, first, second);
     }
 
     private sealed partial class BridgeActor
     {
+        private Func<DevelopmentJobStateStore.Lease, DevelopmentOrderOperationLedger, OrderGuestOutcome> statusObserver = ObserveStatusFixture;
+
         private OrderStatusVerificationContext StatusContextFor(DevelopmentJobStateStore.Lease owner,
             DevelopmentOrderApproval approval, OrderAgentCatalog catalog, BridgeState view, string step, bool historicalGuest = false)
         {
@@ -56,7 +60,7 @@ internal static partial class PersistenceBridgeProbe
                 "FINAL" => StatusView(view.PairAcceptance),
                 _ => throw new InvalidOperationException("ORDER_STATUS_HISTORY")
             } : view.Ledger;
-            return StatusContext(owner, approval, catalog, view, before, step);
+            return StatusContext(owner, approval, catalog, view, before, step, statusObserver);
         }
 
         private void RequireStatusReadback(DevelopmentJobStateStore.Lease owner, DevelopmentOrderApproval approval,
@@ -67,21 +71,21 @@ internal static partial class PersistenceBridgeProbe
             {
                 var guest = StatusView(view.CalculatorGuest);
                 var context = StatusContextFor(owner, approval, catalog, view, "S01", historicalGuest: true);
-                _ = OrderStatusVerifier.RequireCompletedGuest(owner, context, "S01", guest, ObserveStatusFixture(owner, guest));
+                _ = OrderStatusVerifier.RequireCompletedGuest(owner, context, "S01", guest, statusObserver(owner, guest));
                 OrderCheck.Require(view.SelectionCalculatorAcceptance == guest.AcceptS01(claim, first), "ORDER_STATUS_HISTORY");
             }
             if (ledger.AcceptedS02 is { } second)
             {
                 var guest = StatusView(view.FormatterGuest);
                 var context = StatusContextFor(owner, approval, catalog, view, "S02", historicalGuest: true);
-                _ = OrderStatusVerifier.RequireCompletedGuest(owner, context, "S02", guest, ObserveStatusFixture(owner, guest));
+                _ = OrderStatusVerifier.RequireCompletedGuest(owner, context, "S02", guest, statusObserver(owner, guest));
                 OrderCheck.Require(view.PairAcceptance == guest.AcceptS02(claim, second), "ORDER_STATUS_HISTORY");
             }
             if (ledger.AcceptedOrder is { } terminal)
             {
                 var completed = StatusView(view.FinalCompletion);
                 var context = StatusContextFor(owner, approval, catalog, view, "FINAL", historicalGuest: true);
-                _ = OrderStatusVerifier.RequireCompletedGuest(owner, context, "FINAL", completed, ObserveStatusFixture(owner, completed));
+                _ = OrderStatusVerifier.RequireCompletedGuest(owner, context, "FINAL", completed, statusObserver(owner, completed));
                 OrderCheck.Require(ledger == completed.AcceptOrder(claim, terminal), "ORDER_STATUS_HISTORY");
                 return;
             }
@@ -104,7 +108,7 @@ internal static partial class PersistenceBridgeProbe
                 {
                     string step = action == OrderWorkflowAction.AcceptCalculator ? "S01" : action == OrderWorkflowAction.AcceptFormatter ? "S02" : "FINAL";
                     _ = OrderStatusVerifier.RequireCompletedGuest(owner, StatusContextFor(owner, approval, catalog, view, step,
-                        historicalGuest: true), step, ledger, ObserveStatusFixture(owner, ledger));
+                        historicalGuest: true), step, ledger, statusObserver(owner, ledger));
                 }
             }
         }
@@ -174,7 +178,7 @@ internal static partial class PersistenceBridgeProbe
                 string step = previous.Stage switch { 5 => "S01", 11 => "S02", 14 => "FINAL", _ => throw new InvalidOperationException("ORDER_STATUS_GUEST_STAGE") };
                 var next = ledger.CompleteGuest(outcome);
                 _ = OrderStatusVerifier.RequireCompletedGuest(owner, StatusContextFor(owner, approval, catalog, previous, step,
-                    historicalGuest: true), step, next, ObserveStatusFixture(owner, next));
+                    historicalGuest: true), step, next, statusObserver(owner, next));
                 return previous with { Stage = previous.Stage + 1, Ledger = next };
             }
             if (evt.StartsWith("s01-accepted-v1:", StringComparison.Ordinal) && previous.Stage == 6)
@@ -229,7 +233,7 @@ internal static partial class PersistenceBridgeProbe
             Command<AcceptStatus>(command => handle(() =>
             {
                 var context = StatusContextFor(owner, approval, catalog, state, command.Step, historicalGuest: true);
-                var observed = ObserveStatusFixture(owner, state.Ledger);
+                var observed = statusObserver(owner, state.Ledger);
                 long now = DateTime.UtcNow.Ticks;
                 string evt = (command.Step, state.Stage) switch
                 {
@@ -254,9 +258,10 @@ internal static partial class PersistenceBridgeProbe
         var now = DateTimeOffset.UtcNow;
         var marker = new OrderCommentObservation(1, OrderStatusAuthority.OwnerId, OrderStatusAuthority.OwnerLogin,
             $"HaMi-Order-Approval: v1 1 {order.Sha256} {commit}", now.AddMinutes(-1), now.AddMinutes(-1));
-        var approval = DevelopmentOrderApproval.ObserveStatus(new(GitHubIssueGateway.Repository, OrderStatusAuthority.IssueId,
+        var observation = new OrderIssueObservation(GitHubIssueGateway.Repository, OrderStatusAuthority.IssueId,
             OrderStatusContract.Issue, OrderStatusContract.Title, OrderStatusAuthority.OwnerId, OrderStatusAuthority.OwnerLogin,
-            true, true, body, now, true, [marker]), authority);
+            true, true, body, now, true, [marker]);
+        var approval = DevelopmentOrderApproval.ObserveStatus(observation, authority);
         var catalog = OrderAgentCatalog.CreateStatus(OrderStatusAuthority.Model);
         string root = Path.Combine(Path.GetTempPath(), "hami-job-probe-" + Guid.NewGuid().ToString("N"));
         var store = DevelopmentJobStateRoot.OpenOrderProbeFixture(root, create: true);
@@ -420,7 +425,14 @@ internal static partial class PersistenceBridgeProbe
                 using var host = await OrderJournalHost.OpenAsync(owner, first: false);
                 try
                 {
-                    var actor = SelectionFixtureActor(host, owner, root, approval, catalog, statusExecution: true);
+                    var currentApproval = DevelopmentOrderApproval.ObserveStatus(observation with { ObservedAt = now.AddMinutes(1) }, authority);
+                    var historical = DevelopmentOrderApproval.RestoreStatus(currentApproval, owner.RequireArchivedOrder());
+                    OrderCheck.Require(DevelopmentOrderArchive.From(historical) == DevelopmentOrderArchive.From(approval)
+                        && historical.ObservedAt == approval.ObservedAt && currentApproval.ObservedAt > historical.ObservedAt,
+                        "ORDER_STATUS_REENTRY_APPROVAL_FIXTURE");
+                    RejectImport(() => DevelopmentOrderApproval.RestoreStatus(currentApproval,
+                        owner.RequireArchivedOrder() with { ObservedAt = currentApproval.ObservedAt.AddMinutes(1) }));
+                    var actor = SelectionFixtureActor(host, owner, root, historical, catalog, statusExecution: true);
                     var view = await AskImportAsync(host, actor, new ReadState());
                     OrderCheck.Require(view == firstAccepted && selector.Calls == 1 && generator1.Calls == 1 && runs == 1, "ORDER_STATUS_S01_REPLAY");
                     view = await Choose(host, actor, owner, view, "S02");
@@ -504,7 +516,7 @@ internal static partial class PersistenceBridgeProbe
                 }
             }
             finally { Directory.Delete(pendingRoot, recursive: true); }
-            Console.WriteLine("PASS: #83 guarded status execution, one selection, two generations, three controlled guest transports, S01 and terminal replay; recovered pre-dispatch model blocked; no live dispatch.");
+            Console.WriteLine("PASS: #83 guarded status execution, one selection, two generations, three controlled guest transports, S01 and terminal replay; recovered pre-dispatch model blocked; restored historical approval; no live dispatch.");
         }
         finally { Directory.Delete(root, recursive: true); }
     }

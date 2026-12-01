@@ -125,6 +125,13 @@ internal static class DevelopmentSandboxRunner
         RunReservedCoreAsync(repo, source, resultsDirectory, owner, acknowledged, reservation,
             SbxWithCancellationAsync, phaseObserver, cancellationToken, imported: imported);
 
+    internal static Task<ReservedGuestResult> RunStatusReservedAsync(string repo, string source, string resultsDirectory,
+        DevelopmentJobStateStore.Lease owner, OrderStatusVerificationContext status,
+        DevelopmentOrderOperationLedger acknowledged, OrderOperationReservation reservation,
+        Action<string, string, long, int> phaseObserver, CancellationToken cancellationToken = default) =>
+        RunReservedCoreAsync(repo, source, resultsDirectory, owner, acknowledged, reservation,
+            SbxWithCancellationAsync, phaseObserver, cancellationToken, status: status);
+
     // Offline probe supplies the transport, not a result or report path.
     // The production entry above fixes the executable and command surface.
     internal static async Task<ReservedGuestResult> RunReservedCoreAsync(string repo, string source, string resultsDirectory,

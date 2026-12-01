@@ -254,12 +254,29 @@ internal static class DevelopmentOrderModelDispatch
         return new(checkpoint, completion);
     }
 
-    // The existing status generator is still restricted to ScriptedChatClient.
-    // Real provider composition requires separate live host authority.
-    internal static async Task<OrderModelDispatchResult> RunStatusOfflineAsync(
+    // The offline and real status entries share the same reservation and
+    // evidence path. Only the authorized live host uses the native client.
+    internal static Task<OrderModelDispatchResult> RunStatusOfflineAsync(
         DevelopmentJobStateStore.Lease owner, OrderStatusVerificationContext context,
         DevelopmentOrderOperationLedger acknowledged, OrderOperationReservation reservation,
-        DevelopmentAiGenerator generator, CancellationToken cancellationToken)
+        DevelopmentAiGenerator generator, CancellationToken cancellationToken) =>
+        RunStatusCoreAsync(owner, context, acknowledged, reservation, generator, false, cancellationToken);
+
+    internal static async Task<OrderModelDispatchResult> RunStatusReservedAsync(
+        DevelopmentJobStateStore.Lease owner, OrderStatusVerificationContext context,
+        DevelopmentOrderOperationLedger acknowledged, OrderOperationReservation reservation,
+        string apiKey, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        using var client = DevelopmentAiGenerator.CreateReservedClient(apiKey);
+        var generator = new DevelopmentAiGenerator(client, OrderStatusAuthority.Model);
+        return await RunStatusCoreAsync(owner, context, acknowledged, reservation, generator, true, cancellationToken);
+    }
+
+    private static async Task<OrderModelDispatchResult> RunStatusCoreAsync(
+        DevelopmentJobStateStore.Lease owner, OrderStatusVerificationContext context,
+        DevelopmentOrderOperationLedger acknowledged, OrderOperationReservation reservation,
+        DevelopmentAiGenerator generator, bool live, CancellationToken cancellationToken)
     {
         using var deadline = DevelopmentOrderDispatchDeadline.Start(acknowledged, reservation, cancellationToken);
         var claim = owner.CurrentOrder ?? throw new InvalidOperationException("Order claim missing.");
@@ -277,8 +294,11 @@ internal static class DevelopmentOrderModelDispatch
         string input = accepted is null ? baseline : OrderCandidateCheckpoint.FormatterInputHash(claim, accepted);
         _ = deadline.Limit(TimeSpan.FromSeconds(1));
         owner.ConsumeFreshStatusDispatch(acknowledged, reservation);
-        string generated = await generator.GenerateStatusOfflineAsync(context.Approval.Order, reservation.Step,
-            context.Catalog, assignment.Agent, predecessor, deadline.Token).WaitAsync(deadline.Token);
+        string generated = await (live
+            ? generator.GenerateStatusReservedAsync(context.Approval.Order, reservation.Step, context.Catalog,
+                assignment.Agent, predecessor, deadline.Token)
+            : generator.GenerateStatusOfflineAsync(context.Approval.Order, reservation.Step, context.Catalog,
+                assignment.Agent, predecessor, deadline.Token)).WaitAsync(deadline.Token);
         _ = deadline.Limit(TimeSpan.FromSeconds(1));
         byte[] bytes = Utf8.GetBytes(generated);
         _ = DecodeSource(bytes);

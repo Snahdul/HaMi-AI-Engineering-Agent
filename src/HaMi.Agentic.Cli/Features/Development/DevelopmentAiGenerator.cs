@@ -161,6 +161,24 @@ internal sealed class DevelopmentAiGenerator(IChatClient client, string model, b
     {
         cancellationToken.ThrowIfCancellationRequested();
         OrderCheck.Require(client is ScriptedChatClient && !requireNativeResponse, "ORDER_STATUS_OFFLINE_ONLY");
+        return GenerateStatusSourceAsync(order, stepId, catalog, agent, acceptedProjection, cancellationToken);
+    }
+
+    internal Task<string> GenerateStatusReservedAsync(DevelopmentOrder order, string stepId,
+        OrderAgentCatalog catalog, OrderAgentIdentity agent, string? acceptedProjection,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        OrderCheck.Require(client is not ScriptedChatClient && requireNativeResponse && model == OrderStatusAuthority.Model,
+            "ORDER_STATUS_NATIVE_ONLY");
+        return GenerateStatusSourceAsync(order, stepId, catalog, agent, acceptedProjection, cancellationToken);
+    }
+
+    private Task<string> GenerateStatusSourceAsync(DevelopmentOrder order, string stepId,
+        OrderAgentCatalog catalog, OrderAgentIdentity agent, string? acceptedProjection,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
         OrderCheck.Require(catalog.EligibleStatus(order, stepId, model).Any(e => e.Profile.Identity == agent),
             "ORDER_STATUS_ASSIGNMENT");
         OrderCheck.Require(stepId == "S01" ? acceptedProjection is null

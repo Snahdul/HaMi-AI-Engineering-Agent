@@ -21,21 +21,59 @@ internal static class OrderAgentSelection
         return CodingPromptTemplate.Parse(reader.ReadToEnd(), "order-agent-selection", "inputs");
     });
 
-    // S02 only: synthetic approvals and injected offline clients. No live
-    // composition until selection reservation, evidence and replay are integrated.
-    internal static async Task<OrderAgentSelectionDecision> SelectOfflineAsync(DevelopmentOrderApproval approval,
+    // Synthetic approvals and injected clients remain isolated from live
+    // provider composition; the live entry consumes a fresh reservation.
+    internal static Task<OrderAgentSelectionDecision> SelectOfflineAsync(DevelopmentOrderApproval approval,
         Guid jobId, string stepId, int revision, OrderAgentCatalog catalog, IChatClient client,
-        string selectorModel, CancellationToken cancellationToken)
+        string selectorModel, CancellationToken cancellationToken) =>
+        SelectCoreAsync(approval, jobId, stepId, revision, catalog, client, selectorModel, false, cancellationToken);
+
+    // Called only by the separately authorized host. A paid selection must
+    // consume the existing fresh ACK and write its protected dispatch receipt.
+    internal static async Task<OrderAgentSelectionDecision> SelectStatusReservedAsync(DevelopmentJobStateStore.Lease owner,
+        DevelopmentOrderApproval approval, OrderAgentCatalog catalog, DevelopmentOrderOperationLedger acknowledged,
+        OrderSelectionIntent intent, OrderOperationReservation? reservation, string apiKey, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var claim = owner.CurrentOrder ?? throw new InvalidOperationException("Order claim missing.");
+        OrderSelectionIntent.RequireProfile(approval);
+        OrderCheck.Require(approval.BudgetPolicy.StatusProfile && claim.Binding == approval.Binding
+            && owner.RequireArchivedOrder() == DevelopmentOrderArchive.From(approval)
+            && intent == OrderSelectionIntent.Create(claim, approval, intent.StepId, catalog, OrderStatusAuthority.Model),
+            "ORDER_STATUS_SELECTOR_AUTHORITY");
+        owner.RequireOrderSelectionCatalog(approval, catalog);
+        using var client = DevelopmentAiGenerator.CreateReservedClient(apiKey);
+        if (intent.SelectorModel is null)
+        {
+            OrderCheck.Require(reservation is null && acknowledged.Pending is null, "ORDER_STATUS_SELECTOR_ACK");
+            return await SelectCoreAsync(approval, Guid.ParseExact(claim.JobId, "N"), intent.StepId, intent.Revision,
+                catalog, client, OrderStatusAuthority.Model, true, cancellationToken);
+        }
+        var reserved = reservation ?? throw new InvalidOperationException("ORDER_STATUS_SELECTOR_RESERVATION");
+        OrderCheck.Require(acknowledged.Pending == reserved && reserved.Kind == "selection"
+            && reserved.SnapshotHash == intent.Digest() && reserved.Step == intent.StepId,
+            "ORDER_STATUS_SELECTOR_ACK");
+        using var deadline = DevelopmentOrderDispatchDeadline.Start(acknowledged, reserved, cancellationToken);
+        _ = deadline.Limit(TimeSpan.FromSeconds(1));
+        owner.ConsumeOrderSelectionDispatch(approval, catalog, acknowledged, reserved);
+        return await SelectCoreAsync(approval, Guid.ParseExact(claim.JobId, "N"), intent.StepId, intent.Revision,
+            catalog, client, OrderStatusAuthority.Model, true, deadline.Token).WaitAsync(deadline.Token);
+    }
+
+    private static async Task<OrderAgentSelectionDecision> SelectCoreAsync(DevelopmentOrderApproval approval,
+        Guid jobId, string stepId, int revision, OrderAgentCatalog catalog, IChatClient client,
+        string selectorModel, bool liveStatus, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (approval.BudgetPolicy.StatusProfile)
         {
             OrderSelectionIntent.RequireProfile(approval);
-            OrderCheck.Require(client is DevelopmentAiGenerator.ScriptedChatClient
-                && selectorModel == OrderStatusAuthority.Model, "ORDER_STATUS_SELECTOR_OFFLINE_ONLY");
+            OrderCheck.Require((liveStatus ? client is not DevelopmentAiGenerator.ScriptedChatClient
+                : client is DevelopmentAiGenerator.ScriptedChatClient)
+                && selectorModel == OrderStatusAuthority.Model, "ORDER_STATUS_SELECTOR_MODE");
         }
         else
-            OrderCheck.Require(approval.Binding.IssueNumber == 900001 && approval.Binding.OwnerId == 42
+            OrderCheck.Require(!liveStatus && approval.Binding.IssueNumber == 900001 && approval.Binding.OwnerId == 42
                 && approval.Binding.OwnerLogin == "fixture-owner", "ORDER_SELECTION_OFFLINE_ONLY");
         OrderCheck.Require(jobId != Guid.Empty && revision > 0 && OrderCheck.Text(selectorModel, 100),
             "ORDER_SELECTION_BINDING");
@@ -92,7 +130,7 @@ internal static class OrderAgentSelection
         ChatResponse response = await client.GetResponseAsync([new ChatMessage(ChatRole.User, prompt.User)],
             options, cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
-        ReservedModelResponse.RequireCompleted(response, requireNativeResponse: false);
+        ReservedModelResponse.RequireCompleted(response, requireNativeResponse: liveStatus);
         var selection = Parse(response.Text);
         return Bind(selection.AgentId, selection.Rationale, selectorModel, configurationHash);
     }

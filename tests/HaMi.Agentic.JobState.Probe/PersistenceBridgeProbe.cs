@@ -4829,8 +4829,12 @@ internal static partial class PersistenceBridgeProbe
             CancellationToken cancellationToken = default, FailedPairHandover? importSource = null,
             OrderGitBaseline? importBaseline = null, bool liveImport = false, bool inspectHistoricalCorrection = false,
             bool formatterDiagnostics = false, DevelopmentOrderApproval? selectionApproval = null,
-            OrderAgentCatalog? selectionCatalog = null, bool statusExecution = false)
+            OrderAgentCatalog? selectionCatalog = null, bool statusExecution = false,
+            Func<DevelopmentJobStateStore.Lease, DevelopmentOrderOperationLedger, OrderGuestOutcome>? liveStatusObserver = null)
         {
+            OrderCheck.Require(liveStatusObserver is null || statusExecution && policy.StatusProfile, "ORDER_STATUS_OBSERVER_MODE");
+            if (liveStatusObserver is not null)
+                statusObserver = liveStatusObserver;
             OrderCheck.Require(!formatterDiagnostics || importSource is not null
                 && (!liveImport || FailedPairImport.IsAutonomousLiveBinding(claim.Binding)),
                 "ORDER_FORMATTER_DIAGNOSTIC_PROFILE");
