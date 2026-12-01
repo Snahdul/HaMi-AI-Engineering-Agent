@@ -4818,8 +4818,9 @@ internal static partial class PersistenceBridgeProbe
             OrderGitBaseline? importBaseline = null, bool liveImport = false, bool inspectHistoricalCorrection = false,
             bool formatterDiagnostics = false)
         {
-            OrderCheck.Require(!formatterDiagnostics || !liveImport && importSource is not null,
-                "ORDER_FORMATTER_DIAGNOSTIC_FIXTURE_ONLY");
+            OrderCheck.Require(!formatterDiagnostics || importSource is not null
+                && (!liveImport || FailedPairImport.IsAutonomousLiveBinding(claim.Binding)),
+                "ORDER_FORMATTER_DIAGNOSTIC_PROFILE");
             OrderCheck.Require(!inspectHistoricalCorrection || liveImport && importSource is not null
                 && claim.Binding.IssueNumber == FailedPairImport.CorrectionIssue
                 && claim.JobId == "2ab30716b6ee4c3295ceec7c5a95a60f", "ORDER_CORRECTION_INSPECTION_ACTOR");
@@ -4846,10 +4847,11 @@ internal static partial class PersistenceBridgeProbe
             this.limits = limits;
             this.policy = policy;
             bool autonomous = FailedPairImport.IsAutonomousCorrectionBudget(limits);
-            OrderCheck.Require(!autonomous || !liveImport && formatterDiagnostics
-                && claim.Binding.IssueNumber == FailedPairImport.AutonomousFixtureIssue
+            OrderCheck.Require(!autonomous || formatterDiagnostics
+                && (liveImport ? FailedPairImport.IsAutonomousLiveBinding(claim.Binding)
+                    : claim.Binding.IssueNumber == FailedPairImport.AutonomousFixtureIssue)
                 && policy.Sha256 == FailedPairImport.ReviewedAutonomousPolicy().Sha256,
-                "ORDER_AUTONOMOUS_FIXTURE_ONLY");
+                "ORDER_AUTONOMOUS_PROFILE");
             bool correction = FailedPairImport.IsCorrectionBudget(limits) || autonomous;
             OrderCheck.Require(correction == (importSource is not null), "ORDER_IMPORTED_S01_ACTOR_MODE");
             if (importSource is not null)
@@ -4860,10 +4862,11 @@ internal static partial class PersistenceBridgeProbe
                     && archive.Binding == claim.Binding && archive.EffectiveLimits == limits
                     && policy.Sha256 == claim.Binding.PolicyHash && importBaseline is not null
                     && liveImport == (baselineRepository is not null)
-                    && (liveImport ? claim.Binding.IssueNumber == FailedPairImport.CorrectionIssue
-                        && claim.Binding.IssueId == FailedPairImport.CorrectionIssueId
-                        && claim.Binding.OrderHash == FailedPairImport.CorrectionPlanHash
-                        : claim.Binding.IssueNumber == 900001),
+                    && (liveImport ? (autonomous ? FailedPairImport.IsAutonomousLiveBinding(claim.Binding)
+                        : claim.Binding.IssueNumber == FailedPairImport.CorrectionIssue
+                            && claim.Binding.IssueId == FailedPairImport.CorrectionIssueId
+                            && claim.Binding.OrderHash == FailedPairImport.CorrectionPlanHash)
+                        : claim.Binding.IssueNumber == FailedPairImport.AutonomousFixtureIssue),
                     "ORDER_IMPORTED_S01_ACTOR_PROFILE");
                 var initialBaseline = importBaseline ?? throw new InvalidOperationException("Baseline missing.");
                 initialBaseline.RequireBinding(claim.Binding);
@@ -5060,7 +5063,7 @@ internal static partial class PersistenceBridgeProbe
                         var descriptor = state.Ledger.ImportedS01 ?? throw new InvalidOperationException("Import missing.");
                         descriptor.RequireEvidence(owner, importSource);
                         if (liveCorrection)
-                            RequireCorrectionAssignment(claim, command.Request);
+                            RequireCorrectionAssignment(claim, state.Ledger, command.Request);
                         var decision = DevelopmentOrderAdmission.Decide(claim, state.Ledger, command.Request,
                             [new("S02", "guest", 420), new("FINAL", "guest", 420)]);
                         BridgeState next = Next(state, decision.Event);
@@ -5697,7 +5700,7 @@ internal static partial class PersistenceBridgeProbe
                             ? DevelopmentOrderOperationLedger.DecodeSoftStop(evt).Request
                             : DevelopmentOrderOperationLedger.DecodeReservation(evt);
                     if (liveCorrection)
-                        RequireCorrectionAssignment(claim, request);
+                        RequireCorrectionAssignment(claim, previous.Ledger, request);
                     var decision = DevelopmentOrderAdmission.Decide(claim, previous.Ledger, request,
                         [new("S02", "guest", 420), new("FINAL", "guest", 420)]);
                     OrderCheck.Require(decision.Event == evt, "ORDER_IMPORTED_S02_ADMISSION_EVENT");

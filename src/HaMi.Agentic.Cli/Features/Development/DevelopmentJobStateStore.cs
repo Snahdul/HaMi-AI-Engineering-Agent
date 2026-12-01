@@ -152,7 +152,7 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
             OrderCheck.Require(state.Stage is DevelopmentJobState.Published or DevelopmentJobState.CandidateVerified
                 or DevelopmentJobState.Exhausted, "ACCEPTANCE_OTHER_EFFECT_UNKNOWN");
         }
-        if (ownIssue == 0)
+        if (ownIssue is 0 or FailedPairImport.AutonomousLiveIssue)
             OrderCheck.Require(abandoned.Contains(FailedPairImport.CorrectionIssue), "ORDER_CORRECTION_TERMINAL_MISSING");
     }
 

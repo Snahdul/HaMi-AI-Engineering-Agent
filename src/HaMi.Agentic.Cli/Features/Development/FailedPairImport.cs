@@ -13,6 +13,15 @@ internal sealed record FailedPairImport(int Version, string SuccessorJob, string
     internal const int MinimumSeconds = 930;
     internal const int CorrectionIssue = 75;
     internal const int AutonomousFixtureIssue = 900001;
+    internal const int AutonomousLiveIssue = 80;
+    internal const long AutonomousLiveIssueId = 6719896139L;
+    internal const string AutonomousLivePlanHash = "D059BA46550AF3A2611944FF1D79A17817A2A5635F4388A37D53E848C560767C";
+
+    internal static bool IsAutonomousIssue(int issue) => issue is AutonomousFixtureIssue or AutonomousLiveIssue;
+
+    internal static bool IsAutonomousLiveBinding(OrderBinding binding) =>
+        binding.IssueNumber == AutonomousLiveIssue && binding.IssueId == AutonomousLiveIssueId
+        && binding.Revision == 1 && binding.OrderHash == AutonomousLivePlanHash;
     internal const long CorrectionIssueId = 6694667170L;
     internal const string CorrectionPlanHash = "DD96C235006D6BF21157AB718803C0FE18AC5DD321FF1460C4387120B5C5F89A";
     internal const string BaselineCommit = "44eb7f51a94eb69587426515333346d34b21997e";
@@ -64,7 +73,8 @@ internal sealed record FailedPairImport(int Version, string SuccessorJob, string
             && binding.CalculatorBaselineHash == "01534C05F2AF110A2D566EDC7732882C913C602A9016449AD17BAF75BC4284A6"
             && binding.FormatterBaselineHash == "A55F72DABF44FF7077D2A71937050F13A2C3105D66C677BBDCF65858593765FD"
             && claim.JobId != disposition.JobId && (IsCorrectionBudget(archive.EffectiveLimits)
-                || binding.IssueNumber == AutonomousFixtureIssue && IsAutonomousCorrectionBudget(archive.EffectiveLimits)
+                || (binding.IssueNumber == AutonomousFixtureIssue || IsAutonomousLiveBinding(binding))
+                    && IsAutonomousCorrectionBudget(archive.EffectiveLimits)
                     && binding.PolicyHash == ReviewedAutonomousPolicy().Sha256)
             && disposition.JobId == FailedPairDisposition.HistoricalJob
             && disposition.ArchiveHash == FailedPairDisposition.HistoricalArchive

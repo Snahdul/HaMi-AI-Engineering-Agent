@@ -138,7 +138,7 @@ internal sealed class DevelopmentOrder
                     && Number(correctionLimits, "sandboxRuns") == 2
                     && Number(correctionLimits, "elapsedSeconds") >= FailedPairImport.MinimumSeconds
                     && secondModels.GetInt32() == 1 && secondGuests.GetInt32() == 1
-                    || Number(root, "issueNumber") == FailedPairImport.AutonomousFixtureIssue
+                    || FailedPairImport.IsAutonomousIssue(Number(root, "issueNumber"))
                     && FailedPairImport.IsAutonomousCorrectionBudget(new(
                         Number(correctionLimits, "modelCalls"), Number(correctionLimits, "sandboxRuns"),
                         Number(correctionLimits, "elapsedSeconds"), 0, 0,

@@ -74,7 +74,9 @@ internal sealed class DevelopmentOrderBudgetPolicy
         OrderCheck.Require(order.ImportsAcceptedCalculator == (result.S01Models == 0)
             && (result.S01Models != 0 || Defaults == Maximums && result == Defaults
                 && (FailedPairImport.IsCorrectionBudget(result)
-                    || root.GetProperty("issueNumber").GetInt32() == FailedPairImport.AutonomousFixtureIssue
+                    || (root.GetProperty("issueNumber").GetInt32() == FailedPairImport.AutonomousFixtureIssue
+                        || root.GetProperty("issueNumber").GetInt32() == FailedPairImport.AutonomousLiveIssue
+                            && order.Sha256 == FailedPairImport.AutonomousLivePlanHash)
                         && FailedPairImport.IsAutonomousCorrectionBudget(result)
                         && Sha256 == FailedPairImport.ReviewedAutonomousPolicy().Sha256)
                 && FinalVerificationSeconds == 420
