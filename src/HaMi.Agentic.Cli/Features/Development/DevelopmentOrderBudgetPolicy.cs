@@ -10,9 +10,10 @@ internal sealed class DevelopmentOrderBudgetPolicy
     private static readonly UTF8Encoding Utf8 = new(false, true);
     private DevelopmentOrderBudgetPolicy(string source, string hash,
         OrderOperationLimits defaults, OrderOperationLimits maximums, int finalVerificationSeconds, int safetyReserveSeconds,
-        bool agentSelectionEnabled)
+        bool agentSelectionEnabled, bool statusProfile)
     {
         AgentSelectionEnabled = agentSelectionEnabled;
+        StatusProfile = statusProfile;
         FinalVerificationSeconds = finalVerificationSeconds;
         SafetyReserveSeconds = safetyReserveSeconds;
         Source = source;
@@ -26,6 +27,7 @@ internal sealed class DevelopmentOrderBudgetPolicy
     internal OrderOperationLimits Defaults { get; }
     internal OrderOperationLimits Maximums { get; }
     internal bool AgentSelectionEnabled { get; }
+    internal bool StatusProfile { get; }
     internal int FinalVerificationSeconds { get; }
     internal int SafetyReserveSeconds { get; }
 
@@ -38,7 +40,7 @@ internal sealed class DevelopmentOrderBudgetPolicy
         var root = json.RootElement;
         RequireFields(root, ["version", "defaults", "maximums", "finalVerificationSeconds", "safetyReserveSeconds"]);
         int version = Read(root, "version");
-        OrderCheck.Require(version is 2 or 3, "ORDER_BUDGET_POLICY_VERSION");
+        OrderCheck.Require(version is 2 or 3 or 4, "ORDER_BUDGET_POLICY_VERSION");
         OrderOperationLimits defaults = ReadLimits(root.GetProperty("defaults"));
         OrderOperationLimits maximums = ReadLimits(root.GetProperty("maximums"));
         // Existing reviewed pair contract is still the outer safety envelope.
@@ -61,13 +63,20 @@ internal sealed class DevelopmentOrderBudgetPolicy
         OrderCheck.Require(safetySeconds is > 0 and <= 150, "ORDER_BUDGET_SAFETY_TIME");
         OrderCheck.Require(!autonomous || finalSeconds == 420 && safetySeconds == 150,
             "ORDER_AUTONOMOUS_CORRECTION_RESERVE");
-        return new(source, DevelopmentJobState.Hash(bytes), defaults, maximums, finalSeconds, safetySeconds, version == 3);
+        OrderCheck.Require(version != 4 || defaults == OrderStatusAuthority.Limits && maximums == defaults
+            && finalSeconds == 420 && safetySeconds == 150, "ORDER_STATUS_POLICY_PROFILE");
+        return new(source, DevelopmentJobState.Hash(bytes), defaults, maximums, finalSeconds, safetySeconds,
+            version is 3 or 4, version == 4);
     }
 
     internal OrderOperationLimits Resolve(DevelopmentOrder order)
     {
         var root = order.Document;
-        OrderCheck.Require(!AgentSelectionEnabled || root.GetProperty("issueNumber").GetInt32() == 900001
+        bool status = root.GetProperty("contractId").GetString() == OrderStatusContract.Id;
+        OrderCheck.Require(status == StatusProfile, "ORDER_STATUS_POLICY_PROFILE");
+        OrderCheck.Require(!AgentSelectionEnabled || (StatusProfile
+                ? root.GetProperty("issueNumber").GetInt32() == OrderStatusContract.Issue
+                : root.GetProperty("issueNumber").GetInt32() == 900001)
             && !order.ImportsAcceptedCalculator, "ORDER_SELECTION_POLICY_OFFLINE_ONLY");
         var steps = root.GetProperty("steps");
         bool explicitTotal = root.TryGetProperty("limits", out var total);
@@ -81,6 +90,7 @@ internal sealed class DevelopmentOrderBudgetPolicy
             Optional(steps[1], "maxSandboxRuns", Defaults.S02Guests),
             Optional(root.GetProperty("finalVerification"), "maxSandboxRuns", Defaults.FinalGuests));
         ValidateEffective(result);
+        OrderCheck.Require(!StatusProfile || result == Defaults, "ORDER_STATUS_POLICY_LIMITS");
         OrderCheck.Require(order.ImportsAcceptedCalculator == (result.S01Models == 0)
             && (result.S01Models != 0 || Defaults == Maximums && result == Defaults
                 && (FailedPairImport.IsCorrectionBudget(result)

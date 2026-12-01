@@ -48,7 +48,15 @@ internal sealed class DevelopmentOrderApproval
     internal OrderOperationLimits EffectiveLimits { get; }
 
     internal static DevelopmentOrderApproval Observe(OrderIssueObservation issue, OrderReviewedProfile profile,
-        DevelopmentOrderBudgetPolicy budgetPolicy)
+        DevelopmentOrderBudgetPolicy budgetPolicy) => ObserveCore(issue, profile, budgetPolicy, status: null);
+
+    // Explicit entry point, separate from the historical Pair path. A reviewed
+    // profile is supplied by the host, never inferred from the issue being read.
+    internal static DevelopmentOrderApproval ObserveStatus(OrderIssueObservation issue, OrderStatusAuthority status) =>
+        ObserveCore(issue, status.Profile, status.Policy, status);
+
+    private static DevelopmentOrderApproval ObserveCore(OrderIssueObservation issue, OrderReviewedProfile profile,
+        DevelopmentOrderBudgetPolicy budgetPolicy, OrderStatusAuthority? status)
     {
         OrderCheck.Require(issue.Repository == profile.Repository && issue.IssueId > 0
             && issue.Number > 0 && profile.OwnerId > 0 && OrderCheck.Text(profile.OwnerLogin, 100)
@@ -60,7 +68,9 @@ internal sealed class DevelopmentOrderApproval
             "ORDER_REVIEW_PROFILE");
 
         OrderCheck.Require(budgetPolicy.Sha256 == profile.PolicyHash, "ORDER_BUDGET_POLICY_BINDING");
-        DevelopmentOrder order = DevelopmentOrder.ParseIssueBody(issue.Body);
+        DevelopmentOrder order = status is null ? DevelopmentOrder.ParseIssueBody(issue.Body)
+            : DevelopmentOrder.ParseStatusIssueBody(issue.Body);
+        status?.RequireObservation(issue, order);
         OrderOperationLimits effectiveLimits = budgetPolicy.Resolve(order);
         JsonElement plan = order.Document;
         int revision = plan.GetProperty("revision").GetInt32();

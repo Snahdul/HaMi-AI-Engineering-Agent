@@ -75,8 +75,12 @@ internal sealed record DevelopmentOrderArchive(
         OrderBinding binding = claim.Binding;
         // Revalidate archived plan bytes and the selected historical marker,
         // not the completeness/currentness of the remote comment history.
-        DevelopmentOrder order = DevelopmentOrder.ParseIssueBody(Encoding.UTF8.GetBytes(
-            "\x60\x60\x60hami-order-json\n" + archive.Plan + "\x60\x60\x60\n"));
+        byte[] body = Encoding.UTF8.GetBytes("\x60\x60\x60hami-order-json\n" + archive.Plan + "\x60\x60\x60\n");
+        var policy = DevelopmentOrderBudgetPolicy.Parse(new UTF8Encoding(false, true).GetBytes(archive.BudgetPolicy));
+        if (policy.StatusProfile)
+            OrderStatusAuthority.RequireIdentity(binding);
+        DevelopmentOrder order = policy.StatusProfile ? DevelopmentOrder.ParseStatusIssueBody(body)
+            : DevelopmentOrder.ParseIssueBody(body);
         var document = order.Document;
         OrderCommentObservation comment = archive.Comment
             ?? throw new InvalidOperationException("ORDER_ARCHIVE_OBSERVATION");
@@ -92,7 +96,6 @@ internal sealed record DevelopmentOrderArchive(
             && comment.AuthorLogin == binding.OwnerLogin && comment.Body == expected
             && comment.CreatedAt != default && comment.CreatedAt == comment.UpdatedAt
             && comment.CreatedAt <= archive.ObservedAt, "ORDER_ARCHIVE_OBSERVATION");
-        var policy = DevelopmentOrderBudgetPolicy.Parse(new UTF8Encoding(false, true).GetBytes(archive.BudgetPolicy));
         OrderCheck.Require(policy.Sha256 == binding.PolicyHash
             && policy.Resolve(order) == archive.EffectiveLimits, "ORDER_ARCHIVE_EFFECTIVE_BUDGET");
         return archive;
