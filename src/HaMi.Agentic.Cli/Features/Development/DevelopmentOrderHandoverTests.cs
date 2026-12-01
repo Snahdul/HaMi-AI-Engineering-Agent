@@ -27,6 +27,7 @@ internal static class DevelopmentOrderHandoverTests
 
         DevelopmentOrderApproval Approve(OrderIssueObservation observation) => DevelopmentOrderApproval.Observe(observation, profile, policy);
         DevelopmentOrderApproval approved = Approve(issue);
+        OrderAgentCatalogTests.SelfTest(approved);
         DevelopmentOrderClaimTests.SelfTest(approved);
         DevelopmentOrderOperationLedgerTests.SelfTest(approved);
 
