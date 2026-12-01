@@ -1,0 +1,5 @@
+using HaMi.Agentic.Verification;
+
+StatusProjectionChecks.Verify();
+StatusFormatterChecks.Verify();
+Console.WriteLine("HaMi execution status final passed");

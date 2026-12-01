@@ -1,0 +1,49 @@
+using System.Globalization;
+using HaMi.Agentic.Cli.Features.Development;
+
+namespace HaMi.Agentic.Verification;
+
+internal static class StatusFormatterChecks
+{
+    internal static void Verify()
+    {
+        CultureInfo previous = CultureInfo.CurrentCulture;
+        var alternate = (CultureInfo)CultureInfo.InvariantCulture.Clone();
+        alternate.NumberFormat.NumberGroupSeparator = "~";
+        alternate.NumberFormat.PositiveSign = "!";
+        try
+        {
+            foreach (CultureInfo culture in new[] { CultureInfo.InvariantCulture, alternate, CultureInfo.GetCultureInfo("de-DE") })
+            {
+                CultureInfo.CurrentCulture = culture;
+                Check(OrderExecutionStatus.Project(4, 3, 2, 0, 180, 1800, OrderExecutionPending.None, true, false, false),
+                    "ORDER_STATUS: state=completed; selectionReservations=2; generationReservations=2; guestReservations=3; uniqueAssignments=0; pending=none; reservedSeconds=180; unreservedSeconds=1620");
+                Check(OrderExecutionStatus.Project(0, 0, 0, 1, 0, 1800, OrderExecutionPending.None, false, false, false),
+                    "ORDER_STATUS: state=active; selectionReservations=0; generationReservations=0; guestReservations=0; uniqueAssignments=1; pending=none; reservedSeconds=0; unreservedSeconds=1800");
+                Check(OrderExecutionStatus.Project(1, 0, 0, 0, 30, 1800, OrderExecutionPending.Selection, false, false, false),
+                    "ORDER_STATUS: state=pending; selectionReservations=1; generationReservations=0; guestReservations=0; uniqueAssignments=0; pending=selection; reservedSeconds=30; unreservedSeconds=1770");
+                Check(OrderExecutionStatus.Project(2, 0, 1, 0, 60, 1800, OrderExecutionPending.Generation, false, true, true),
+                    "ORDER_STATUS: state=pending; selectionReservations=1; generationReservations=1; guestReservations=0; uniqueAssignments=0; pending=generation; reservedSeconds=60; unreservedSeconds=1740");
+                Check(OrderExecutionStatus.Project(2, 1, 1, 0, 120, 1800, OrderExecutionPending.Guest, false, false, false),
+                    "ORDER_STATUS: state=pending; selectionReservations=1; generationReservations=1; guestReservations=1; uniqueAssignments=0; pending=guest; reservedSeconds=120; unreservedSeconds=1680");
+                Check(OrderExecutionStatus.Project(2, 1, 1, 0, 1800, 1800, OrderExecutionPending.None, false, true, true),
+                    "ORDER_STATUS: state=await-budget; selectionReservations=1; generationReservations=1; guestReservations=1; uniqueAssignments=0; pending=none; reservedSeconds=1800; unreservedSeconds=0");
+                Check(OrderExecutionStatus.Project(2, 1, 1, 0, 120, 1800, OrderExecutionPending.None, false, false, true),
+                    "ORDER_STATUS: state=review-required; selectionReservations=1; generationReservations=1; guestReservations=1; uniqueAssignments=0; pending=none; reservedSeconds=120; unreservedSeconds=1680");
+                Check(OrderExecutionStatus.Project(int.MaxValue, 0, 0, 0, int.MaxValue, int.MaxValue,
+                    OrderExecutionPending.Generation, false, false, false),
+                    "ORDER_STATUS: state=pending; selectionReservations=0; generationReservations=2147483647; guestReservations=0; uniqueAssignments=0; pending=generation; reservedSeconds=2147483647; unreservedSeconds=0");
+            }
+        }
+        finally
+        {
+            CultureInfo.CurrentCulture = previous;
+        }
+    }
+
+    private static void Check(OrderExecutionStatus status, string expected)
+    {
+        if (!string.Equals(OrderExecutionStatusFormatter.Format(status), expected, StringComparison.Ordinal))
+            throw new InvalidOperationException("STATUS_FORMAT_MISMATCH");
+    }
+}
