@@ -68,6 +68,22 @@ internal static class DevelopmentOrderWorkflow
             return OrderWorkflowAction.GenerateCalculator;
         }
 
+        // A paid selector decision consumes a model operation but does not
+        // generate source. Its replay leads to the original generation obligation.
+        if (ledger.AgentSelectionEnabled)
+        {
+            var selection = new[] { ledger.S01Selection, ledger.S02Selection }
+                .SingleOrDefault(s => s?.Reservation?.OperationId == id);
+            if (selection is not null)
+            {
+                OrderCheck.Require(ledger.LastOutcome == "succeeded" && ledger.LastEvidenceHash == selection.Digest()
+                    && (selection.Intent.StepId == "S01" && calculator is null && pair is null
+                        || selection.Intent.StepId == "S02" && calculator is not null && pair is null),
+                    "ORDER_WORKFLOW_SELECTION_HISTORY");
+                return selection.Intent.StepId == "S01" ? OrderWorkflowAction.GenerateCalculator : OrderWorkflowAction.GenerateFormatter;
+            }
+        }
+
         if (ledger.LatestGuestOutcome is { } guest && guest.Reservation.OperationId == id)
         {
             guest.Validate(claim.ArchiveHash, guest.Reservation);

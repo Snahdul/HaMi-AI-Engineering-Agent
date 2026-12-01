@@ -9,8 +9,10 @@ internal sealed class DevelopmentOrderBudgetPolicy
 {
     private static readonly UTF8Encoding Utf8 = new(false, true);
     private DevelopmentOrderBudgetPolicy(string source, string hash,
-        OrderOperationLimits defaults, OrderOperationLimits maximums, int finalVerificationSeconds, int safetyReserveSeconds)
+        OrderOperationLimits defaults, OrderOperationLimits maximums, int finalVerificationSeconds, int safetyReserveSeconds,
+        bool agentSelectionEnabled)
     {
+        AgentSelectionEnabled = agentSelectionEnabled;
         FinalVerificationSeconds = finalVerificationSeconds;
         SafetyReserveSeconds = safetyReserveSeconds;
         Source = source;
@@ -23,6 +25,7 @@ internal sealed class DevelopmentOrderBudgetPolicy
     internal string Sha256 { get; }
     internal OrderOperationLimits Defaults { get; }
     internal OrderOperationLimits Maximums { get; }
+    internal bool AgentSelectionEnabled { get; }
     internal int FinalVerificationSeconds { get; }
     internal int SafetyReserveSeconds { get; }
 
@@ -34,7 +37,8 @@ internal sealed class DevelopmentOrderBudgetPolicy
         using var json = JsonDocument.Parse(source, new JsonDocumentOptions { MaxDepth = 4 });
         var root = json.RootElement;
         RequireFields(root, ["version", "defaults", "maximums", "finalVerificationSeconds", "safetyReserveSeconds"]);
-        OrderCheck.Require(Read(root, "version") == 2, "ORDER_BUDGET_POLICY_VERSION");
+        int version = Read(root, "version");
+        OrderCheck.Require(version is 2 or 3, "ORDER_BUDGET_POLICY_VERSION");
         OrderOperationLimits defaults = ReadLimits(root.GetProperty("defaults"));
         OrderOperationLimits maximums = ReadLimits(root.GetProperty("maximums"));
         // Existing reviewed pair contract is still the outer safety envelope.
@@ -42,6 +46,10 @@ internal sealed class DevelopmentOrderBudgetPolicy
         Validate(maximums, new(4, 5, 1800, 2, 2, 2, 2, 1));
         Validate(defaults, maximums);
         bool autonomous = FailedPairImport.IsAutonomousCorrectionBudget(defaults);
+        // Version 3 is an explicit opt-in to the bounded synthetic selection slice.
+        // It reuses the same model/step/time ceilings; no imported predecessor profile.
+        OrderCheck.Require(version != 3 || defaults.S01Models > 0 && maximums.S01Models > 0,
+            "ORDER_SELECTION_POLICY_PROFILE");
         if (defaults.S01Models == 0 || maximums.S01Models == 0)
             OrderCheck.Require(defaults == maximums && (FailedPairImport.IsCorrectionBudget(defaults) || autonomous),
                 "ORDER_IMPORTED_PREDECESSOR_POLICY");
@@ -53,12 +61,14 @@ internal sealed class DevelopmentOrderBudgetPolicy
         OrderCheck.Require(safetySeconds is > 0 and <= 150, "ORDER_BUDGET_SAFETY_TIME");
         OrderCheck.Require(!autonomous || finalSeconds == 420 && safetySeconds == 150,
             "ORDER_AUTONOMOUS_CORRECTION_RESERVE");
-        return new(source, DevelopmentJobState.Hash(bytes), defaults, maximums, finalSeconds, safetySeconds);
+        return new(source, DevelopmentJobState.Hash(bytes), defaults, maximums, finalSeconds, safetySeconds, version == 3);
     }
 
     internal OrderOperationLimits Resolve(DevelopmentOrder order)
     {
         var root = order.Document;
+        OrderCheck.Require(!AgentSelectionEnabled || root.GetProperty("issueNumber").GetInt32() == 900001
+            && !order.ImportsAcceptedCalculator, "ORDER_SELECTION_POLICY_OFFLINE_ONLY");
         var steps = root.GetProperty("steps");
         bool explicitTotal = root.TryGetProperty("limits", out var total);
         var result = new OrderOperationLimits(

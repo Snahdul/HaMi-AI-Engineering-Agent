@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.Json.Nodes;
 using Microsoft.Extensions.AI;
 using OpenAI.Responses;
 
@@ -6,15 +7,21 @@ namespace HaMi.Agentic.Cli.Features.Development;
 
 internal static class OrderAgentSelectionTests
 {
-    internal static async Task SelfTestAsync(string repo)
+    internal static DevelopmentOrderApproval CreateFixtureApproval(string repo, bool selectionBudget = false)
     {
         // Same reviewed synthetic plan as the order/handover tests; no account or GitHub access.
         string plan = File.ReadAllText(Path.Combine(repo, "samples/DevelopmentOrder/pair-order.json"))
             .Replace("\r\n", "\n", StringComparison.Ordinal);
         byte[] body = Encoding.UTF8.GetBytes("\x60\x60\x60hami-order-json\n" + plan + "\x60\x60\x60\n");
         var order = DevelopmentOrder.ParseIssueBody(body);
-        var policy = DevelopmentOrderBudgetPolicy.Parse(File.ReadAllBytes(Path.Combine(repo,
-            "policies/development/pair-budget.fixture.policy.json")));
+        byte[] policyBytes = File.ReadAllBytes(Path.Combine(repo, "policies/development/pair-budget.fixture.policy.json"));
+        if (selectionBudget)
+        {
+            var json = JsonNode.Parse(Encoding.UTF8.GetString(policyBytes))!.AsObject();
+            json["version"] = 3;
+            policyBytes = Encoding.UTF8.GetBytes(json.ToJsonString());
+        }
+        var policy = DevelopmentOrderBudgetPolicy.Parse(policyBytes);
         string hash = DevelopmentJobState.Hash(Encoding.UTF8.GetBytes("selection fixture only"));
         var document = order.Document;
         string repository = document.GetProperty("repository").GetString()!;
@@ -24,9 +31,14 @@ internal static class OrderAgentSelectionTests
             policy.Sha256, hash, hash);
         var marker = new OrderCommentObservation(1, 42, "fixture-owner",
             $"HaMi-Order-Approval: v1 1 {order.Sha256} {baseCommit}", time, time);
-        var approval = DevelopmentOrderApproval.Observe(new(repository, 901, document.GetProperty("issueNumber").GetInt32(),
+        return DevelopmentOrderApproval.Observe(new(repository, 901, document.GetProperty("issueNumber").GetInt32(),
             document.GetProperty("title").GetString()!, 42, "fixture-owner", true, true, body,
             time.AddMinutes(1), true, [marker]), profile, policy);
+    }
+
+    internal static async Task SelfTestAsync(string repo)
+    {
+        var approval = CreateFixtureApproval(repo);
         Guid jobId = Guid.NewGuid();
         var standard = OrderAgentCatalog.CreatePair("fixture-standard");
         var first = standard.Eligible(approval, "S02").Single();

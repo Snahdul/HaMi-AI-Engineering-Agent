@@ -51,17 +51,7 @@ internal static class OrderAgentSelection
 
         var step = approval.Order.Document.GetProperty("steps").EnumerateArray()
             .Single(s => s.GetProperty("id").GetString() == stepId);
-        var schema = JsonSerializer.SerializeToElement(new
-        {
-            type = "object",
-            additionalProperties = false,
-            properties = new
-            {
-                agentId = new { type = "string", @enum = eligible.Select(e => e.Profile.Identity.Id).ToArray() },
-                rationale = new { type = "string" }
-            },
-            required = new[] { "agentId", "rationale" }
-        });
+        var schema = SelectionSchema(eligible);
         string inputs = JsonSerializer.Serialize(new
         {
             stepId,
@@ -78,18 +68,7 @@ internal static class OrderAgentSelection
             })
         });
         CodingPrompt prompt = Prompt.Value.RenderJsonInput("inputs", inputs);
-        string configurationHash = DevelopmentJobState.Hash(OrderStorageJson.Encode(new
-        {
-            Version = 1,
-            Provider = "openai",
-            Model = selectorModel,
-            PromptHash = Prompt.Value.Sha256,
-            MaxOutputTokens,
-            Store = false,
-            Background = false,
-            Tools = false,
-            Schema = schema
-        }, DevelopmentJobState.MaxBytes));
+        string configurationHash = ConfigurationHash(eligible, selectorModel);
 #pragma warning disable OPENAI001
         var options = new ChatOptions
         {
@@ -109,6 +88,37 @@ internal static class OrderAgentSelection
         ReservedModelResponse.RequireCompleted(response, requireNativeResponse: false);
         var selection = Parse(response.Text);
         return Bind(selection.AgentId, selection.Rationale, selectorModel, configurationHash);
+    }
+
+    private static JsonElement SelectionSchema(OrderAgentCatalogEntry[] eligible) =>
+        JsonSerializer.SerializeToElement(new
+        {
+            type = "object",
+            additionalProperties = false,
+            properties = new
+            {
+                agentId = new { type = "string", @enum = eligible.Select(e => e.Profile.Identity.Id).ToArray() },
+                rationale = new { type = "string" }
+            },
+            required = new[] { "agentId", "rationale" }
+        });
+
+    internal static string ConfigurationHash(OrderAgentCatalogEntry[] eligible, string selectorModel)
+    {
+        OrderCheck.Require(eligible.Length > 1 && OrderCheck.Text(selectorModel, 100), "ORDER_SELECTION_CONFIGURATION");
+        var schema = SelectionSchema(eligible);
+        return DevelopmentJobState.Hash(OrderStorageJson.Encode(new
+        {
+            Version = 1,
+            Provider = "openai",
+            Model = selectorModel,
+            PromptHash = Prompt.Value.Sha256,
+            MaxOutputTokens,
+            Store = false,
+            Background = false,
+            Tools = false,
+            Schema = schema
+        }, DevelopmentJobState.MaxBytes));
     }
 
     private static (string AgentId, string Rationale) Parse(string text)
