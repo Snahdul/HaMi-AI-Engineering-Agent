@@ -942,16 +942,17 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
         {
             RequireOrderStorage();
             var claim = CurrentOrder ?? throw new InvalidOperationException("Order claim missing.");
-            OrderCheck.Require(claim.Binding == approval.Binding && approval.BudgetPolicy.AgentSelectionEnabled
-                && claim.Binding.IssueNumber == 900001 && claim.Binding.OwnerId == 42
-                && claim.Binding.OwnerLogin == "fixture-owner"
-                && RequireArchivedOrder() == DevelopmentOrderArchive.From(approval), "ORDER_SELECTION_OFFLINE_ONLY");
+            OrderSelectionIntent.RequireProfile(approval);
+            OrderCheck.Require(claim.Binding == approval.Binding
+                && RequireArchivedOrder() == DevelopmentOrderArchive.From(approval), "ORDER_SELECTION_ARCHIVE_BINDING");
             return claim;
         }
 
         internal void StoreOrderSelectionCatalog(DevelopmentOrderApproval approval, OrderAgentCatalog catalog)
         {
             _ = RequireSelectionArchive(approval);
+            if (approval.BudgetPolicy.StatusProfile)
+                _ = catalog.Eligible(approval, "S01");
             ValidateOrderJournalFiles();
             WriteNew(journalPath + ".selection-catalog", catalog.Snapshot());
             RequireOrderSelectionCatalog(approval, catalog);
@@ -960,6 +961,8 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
         internal void RequireOrderSelectionCatalog(DevelopmentOrderApproval approval, OrderAgentCatalog catalog)
         {
             _ = RequireSelectionArchive(approval);
+            if (approval.BudgetPolicy.StatusProfile)
+                _ = catalog.Eligible(approval, "S01");
             RequireSelectionBytes(journalPath + ".selection-catalog", catalog.Snapshot(), DevelopmentJobState.MaxBytes);
         }
 

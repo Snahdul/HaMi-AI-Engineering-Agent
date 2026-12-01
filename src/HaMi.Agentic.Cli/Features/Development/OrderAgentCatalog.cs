@@ -89,6 +89,12 @@ internal sealed class OrderAgentCatalog
     internal OrderAgentCatalogEntry[] Eligible(DevelopmentOrderApproval approval, string stepId, bool correction = false)
     {
         OrderCheck.Require(stepId is "S01" or "S02" && (!correction || stepId == "S02"), "ORDER_CATALOG_STEP");
+        if (approval.BudgetPolicy.StatusProfile)
+        {
+            OrderStatusAuthority.RequireIdentity(approval.Binding);
+            OrderCheck.Require(!correction, "ORDER_STATUS_CATALOG_CORRECTION");
+            return EligibleStatus(approval.Order, stepId, OrderStatusAuthority.Model);
+        }
         var steps = approval.Order.Document.GetProperty("steps").EnumerateArray()
             .Where(s => s.GetProperty("id").GetString() == stepId).ToArray();
         OrderCheck.Require(steps.Length == 1, "ORDER_CATALOG_STEP");

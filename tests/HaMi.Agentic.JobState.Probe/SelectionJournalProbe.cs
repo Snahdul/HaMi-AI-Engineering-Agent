@@ -9,7 +9,22 @@ internal static partial class PersistenceBridgeProbe
     private sealed record AdmitSelection(OrderOperationReservation Request, OrderSelectionIntent Intent);
     private sealed record CommitSelection(OrderSelectionRecord Record);
 
+    private static int SelectionSeconds(DevelopmentOrderBudgetPolicy policy) => policy.StatusProfile ? 90 : 30;
+
+    private static string SelectionModel(DevelopmentOrderBudgetPolicy policy) =>
+        policy.StatusProfile ? OrderStatusAuthority.Model : SelectionFixtureModel;
+
     private static OrderRequiredOperation[] SelectionRequiredAfter(DevelopmentOrderBudgetPolicy policy, string step = "S01") =>
+        (policy.StatusProfile, step) switch
+        {
+            (true, "S01") => [new("S01", "model", 90), new("S01", "guest", 420), new("S02", "model", 90),
+                new("S02", "guest", 420), new("FINAL", "guest", policy.FinalVerificationSeconds)],
+            (true, "S02") => [new("S02", "model", 90), new("S02", "guest", 420),
+                new("FINAL", "guest", policy.FinalVerificationSeconds)],
+            _ => PairSelectionRequiredAfter(policy, step)
+        };
+
+    private static OrderRequiredOperation[] PairSelectionRequiredAfter(DevelopmentOrderBudgetPolicy policy, string step) =>
         step switch
         {
             "S01" => [new("S01", "model", 30), new("S01", "guest", 30), new("S02", "model", 30),
@@ -29,8 +44,8 @@ internal static partial class PersistenceBridgeProbe
             DevelopmentOrderApproval approval, OrderAgentCatalog catalog, string root, bool pairExecution)
         {
             OrderCheck.Require(archive == DevelopmentOrderArchive.From(approval) && archive.Binding == claim.Binding
-                && limits == approval.EffectiveLimits && policy.Sha256 == approval.BudgetPolicy.Sha256,
-                "ORDER_SELECTION_ACTOR_PROFILE");
+                && limits == approval.EffectiveLimits && policy.Sha256 == approval.BudgetPolicy.Sha256
+                && (!policy.StatusProfile || !pairExecution), "ORDER_SELECTION_ACTOR_PROFILE");
             owner.RequireOrderSelectionCatalog(approval, catalog);
 
             void RequireStage(BridgeState view, string step) => OrderCheck.Require(
@@ -48,9 +63,9 @@ internal static partial class PersistenceBridgeProbe
                     if (request.Kind != "selection")
                         return null;
                     RequireStage(previous, request.Step);
-                    OrderCheck.Require(request.ReservedSeconds == 30, "ORDER_SELECTION_FIXTURE_RESERVATION");
+                    OrderCheck.Require(request.ReservedSeconds == SelectionSeconds(policy), "ORDER_SELECTION_FIXTURE_RESERVATION");
                     var intent = owner.RequireOrderSelectionIntent(approval, catalog, request);
-                    OrderCheck.Require(intent.SelectorModel == SelectionFixtureModel, "ORDER_SELECTION_FIXTURE_MODEL");
+                    OrderCheck.Require(intent.SelectorModel == SelectionModel(policy), "ORDER_SELECTION_FIXTURE_MODEL");
                     var admission = DevelopmentOrderAdmission.Decide(claim, previous.Ledger, request,
                         SelectionRequiredAfter(policy, request.Step));
                     OrderCheck.Require(admission.Event == evt, "ORDER_SELECTION_ADMISSION_EVENT");
@@ -166,8 +181,8 @@ internal static partial class PersistenceBridgeProbe
             Command<AdmitSelection>(command => Handle(() =>
             {
                 RequireStage(state, command.Request.Step);
-                OrderCheck.Require(command.Request is { Kind: "selection", ReservedSeconds: 30 }
-                    && command.Intent.SelectorModel == SelectionFixtureModel, "ORDER_SELECTION_FIXTURE_RESERVATION");
+                OrderCheck.Require(command.Request.Kind == "selection" && command.Request.ReservedSeconds == SelectionSeconds(policy)
+                    && command.Intent.SelectorModel == SelectionModel(policy), "ORDER_SELECTION_FIXTURE_RESERVATION");
                 var admission = DevelopmentOrderAdmission.Decide(claim, state.Ledger, command.Request,
                     SelectionRequiredAfter(policy, command.Request.Step));
                 owner.StoreOrderSelectionIntent(approval, catalog, command.Request, command.Intent);
@@ -210,23 +225,34 @@ internal static partial class PersistenceBridgeProbe
         bool unknown = incomplete || skipDispatch;
         int expectedCalls = unique || skipDispatch ? 0 : 1;
         var policy = approval.BudgetPolicy;
-        var standard = OrderAgentCatalog.CreatePair("fixture-standard");
-        var calculator = standard.Eligible(approval, "S01").Single();
-        var alternate = OrderAgentCatalog.CreatePair("fixture-integer-boundaries").Eligible(approval, "S01").Single();
-        alternate = alternate with
+        OrderAgentCatalog catalog;
+        string answer;
+        if (policy.StatusProfile)
         {
-            Specialization = "Synthetic integer boundary specialist.",
-            Profile = alternate.Profile with
+            OrderCheck.Require(!unique, "ORDER_STATUS_TEST_SELECTION");
+            catalog = OrderAgentCatalog.CreateStatus(OrderStatusAuthority.Model);
+            answer = """{"agentId":"status-projection-boundary","rationale":"Matches the reviewed reservation boundary objective."}""";
+        }
+        else
+        {
+            var standard = OrderAgentCatalog.CreatePair("fixture-standard");
+            var calculator = standard.Eligible(approval, "S01").Single();
+            var alternate = OrderAgentCatalog.CreatePair("fixture-integer-boundaries").Eligible(approval, "S01").Single();
+            alternate = alternate with
             {
-                Identity = alternate.Profile.Identity with { Id = "fixture-boundaries", ProfileHash = new string('B', 64) }
-            }
-        };
-        var formatter = standard.Eligible(approval, "S02").Single();
-        var catalog = unique ? new OrderAgentCatalog([calculator, formatter]) : new OrderAgentCatalog([calculator, alternate, formatter]);
+                Specialization = "Synthetic integer boundary specialist.",
+                Profile = alternate.Profile with
+                {
+                    Identity = alternate.Profile.Identity with { Id = "fixture-boundaries", ProfileHash = new string('B', 64) }
+                }
+            };
+            var formatter = standard.Eligible(approval, "S02").Single();
+            catalog = unique ? new OrderAgentCatalog([calculator, formatter]) : new OrderAgentCatalog([calculator, alternate, formatter]);
+            answer = """{"agentId":"fixture-boundaries","rationale":"Matches the reviewed integer boundary objective."}""";
+        }
         string root = Path.Combine(Path.GetTempPath(), "hami-job-probe-" + Guid.NewGuid().ToString("N"));
         var store = DevelopmentJobStateRoot.OpenOrderProbeFixture(root, create: true);
-        using var fake = new DevelopmentAiGenerator.ScriptedChatClient(
-            """{"agentId":"fixture-boundaries","rationale":"Matches the reviewed integer boundary objective."}""",
+        using var fake = new DevelopmentAiGenerator.ScriptedChatClient(answer,
             incomplete ? ChatFinishReason.Length : ChatFinishReason.Stop);
         try
         {
@@ -242,6 +268,11 @@ internal static partial class PersistenceBridgeProbe
                 journal = host.Database;
                 try
                 {
+                    if (policy.StatusProfile)
+                    {
+                        RejectImport(() => owner.StoreOrderSelectionCatalog(approval, OrderAgentCatalog.CreateStatus("fixture-wrong-model")));
+                        RejectImport(() => OrderSelectionIntent.Create(claim, approval, "S01", catalog, "fixture-wrong-model"));
+                    }
                     owner.StoreOrderSelectionCatalog(approval, catalog);
                     var actor = SelectionFixtureActor(host, owner, root, approval, catalog);
                     var empty = await AskImportAsync(host, actor, new ReadState());
@@ -249,17 +280,17 @@ internal static partial class PersistenceBridgeProbe
                         "ORDER_SELECTION_JOURNAL_EMPTY");
                     var started = await AskImportAsync(host, actor, new Advance(DevelopmentOrderOperationLedger.EncodeStart(
                         new(1, claim.ArchiveHash, DateTime.UtcNow.Ticks))));
-                    var intent = OrderSelectionIntent.Create(claim, approval, "S01", catalog, SelectionFixtureModel);
+                    var intent = OrderSelectionIntent.Create(claim, approval, "S01", catalog, SelectionModel(policy));
                     var pending = started.Ledger;
                     OrderAgentSelectionDecision? chosen = null;
                     if (unique)
                     {
                         chosen = await OrderAgentSelection.SelectOfflineAsync(approval, Guid.ParseExact(claim.JobId, "N"),
-                            "S01", 1, catalog, fake, SelectionFixtureModel, CancellationToken.None);
+                            "S01", 1, catalog, fake, SelectionModel(policy), CancellationToken.None);
                     }
                     else
                     {
-                        reservation = pending.Propose(claim.JobId, "S01", "selection", 30, DateTime.UtcNow.Ticks, null, intent.Digest());
+                        reservation = pending.Propose(claim.JobId, "S01", "selection", SelectionSeconds(policy), DateTime.UtcNow.Ticks, null, intent.Digest());
                         var admission = DevelopmentOrderAdmission.Decide(claim, pending, reservation, SelectionRequiredAfter(policy));
                         var ack = await AskImportAsync(host, actor, new AdmitSelection(reservation, intent));
                         DevelopmentOrderAdmission.RequireAcknowledged(claim, admission, ack.Ledger);
@@ -273,7 +304,7 @@ internal static partial class PersistenceBridgeProbe
                             try
                             {
                                 chosen = await OrderAgentSelection.SelectOfflineAsync(approval, Guid.ParseExact(claim.JobId, "N"),
-                                    "S01", 1, catalog, fake, SelectionFixtureModel, deadline.Token);
+                                    "S01", 1, catalog, fake, SelectionModel(policy), deadline.Token);
                             }
                             catch (InvalidOperationException ex) when (incomplete && ex.Message == "ORDER_MODEL_RESPONSE_INCOMPLETE")
                             {
@@ -295,6 +326,10 @@ internal static partial class PersistenceBridgeProbe
                             "ORDER_SELECTION_ORPHAN_RECORD");
                         var accepted = await AskImportAsync(host, actor, new CommitSelection(record));
                         expected = pending.RecordSelection(claim, approval, catalog, record);
+                        if (policy.StatusProfile)
+                            OrderCheck.Require(record.Decision.Assignment.Agent.Id == OrderStatusSpecialists.BoundaryId
+                                && record.Intent.SelectorConfigurationHash == OrderAgentSelection.ConfigurationHash(
+                                    catalog.Eligible(approval, "S01"), OrderStatusAuthority.Model), "ORDER_STATUS_SELECTION_RECEIPT");
                         OrderCheck.Require(accepted.Ledger == expected, "ORDER_SELECTION_JOURNAL_DECISION_ACK");
                         await RejectImportAsync(() => AskImportAsync(host, actor, new CommitSelection(record)));
                     }
@@ -318,7 +353,7 @@ internal static partial class PersistenceBridgeProbe
                     var recovered = await AskImportAsync(host, actor, new ReadState());
                     host.Guard.RequireObserved();
                     OrderCheck.Require(recovered.Ledger == expected && recovered.Ledger.Models == (unique ? 0 : 1)
-                        && recovered.Ledger.ReservedSeconds == (unique ? 0 : 30) && recovered.Ledger.Guests == 0
+                        && recovered.Ledger.ReservedSeconds == (unique ? 0 : SelectionSeconds(policy)) && recovered.Ledger.Guests == 0
                         && recovered.Ledger.LatestCandidate is null
                         && DevelopmentOrderWorkflow.Select(claim, recovered.Ledger) == (unknown
                             ? OrderWorkflowAction.ReconcilePending : OrderWorkflowAction.GenerateCalculator),
@@ -359,6 +394,28 @@ internal static partial class PersistenceBridgeProbe
         {
             Directory.Delete(root, recursive: true);
         }
+    }
+
+    // #83 profile exercised in a disposable probe root with synthetic owner
+    // observation. No network/credentials or real provider composition.
+    internal static async Task SelfTestStatusSelectionJournalAsync(string repo)
+    {
+        string plan = File.ReadAllText(Path.Combine(repo, "samples/DevelopmentOrder/execution-status-order.fixture.json"))
+            .Replace("\r\n", "\n", StringComparison.Ordinal);
+        byte[] body = System.Text.Encoding.UTF8.GetBytes("```hami-order-json\n" + plan + "```\n");
+        var order = DevelopmentOrder.ParseStatusIssueBody(body);
+        string commit = order.Document.GetProperty("baseCommit").GetString()!;
+        var authority = await OrderStatusAuthority.InspectAsync(repo, commit, order.Sha256, CancellationToken.None);
+        var now = DateTimeOffset.UtcNow;
+        var marker = new OrderCommentObservation(1, OrderStatusAuthority.OwnerId, OrderStatusAuthority.OwnerLogin,
+            $"HaMi-Order-Approval: v1 1 {order.Sha256} {commit}", now.AddMinutes(-1), now.AddMinutes(-1));
+        var observation = new OrderIssueObservation(GitHubIssueGateway.Repository, OrderStatusAuthority.IssueId,
+            OrderStatusContract.Issue, OrderStatusContract.Title, OrderStatusAuthority.OwnerId, OrderStatusAuthority.OwnerLogin,
+            true, true, body, now, true, [marker]);
+        var approval = DevelopmentOrderApproval.ObserveStatus(observation, authority);
+        await SelectionJournalCaseAsync(approval, unique: false, incomplete: false);
+        await SelectionJournalCaseAsync(approval, unique: false, incomplete: false, skipDispatch: true);
+        Console.WriteLine("PASS: #83 catalog-bound selection in guarded Akka/SQLite, shared budget and exact replay; pending cannot redispatch; no live dispatch.");
     }
 
     private static IActorRef SelectionFixtureActor(OrderJournalHost host, DevelopmentJobStateStore.Lease owner,

@@ -28,8 +28,15 @@ internal static class OrderAgentSelection
         string selectorModel, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        OrderCheck.Require(approval.Binding.IssueNumber == 900001 && approval.Binding.OwnerId == 42
-            && approval.Binding.OwnerLogin == "fixture-owner", "ORDER_SELECTION_OFFLINE_ONLY");
+        if (approval.BudgetPolicy.StatusProfile)
+        {
+            OrderSelectionIntent.RequireProfile(approval);
+            OrderCheck.Require(client is DevelopmentAiGenerator.ScriptedChatClient
+                && selectorModel == OrderStatusAuthority.Model, "ORDER_STATUS_SELECTOR_OFFLINE_ONLY");
+        }
+        else
+            OrderCheck.Require(approval.Binding.IssueNumber == 900001 && approval.Binding.OwnerId == 42
+                && approval.Binding.OwnerLogin == "fixture-owner", "ORDER_SELECTION_OFFLINE_ONLY");
         OrderCheck.Require(jobId != Guid.Empty && revision > 0 && OrderCheck.Text(selectorModel, 100),
             "ORDER_SELECTION_BINDING");
         var eligible = catalog.Eligible(approval, stepId);

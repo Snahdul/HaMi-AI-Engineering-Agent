@@ -7,12 +7,31 @@ internal sealed record OrderSelectionIntent(int Version, string ArchiveHash, str
 {
     internal string Digest() => DevelopmentJobState.Hash(OrderStorageJson.Encode(this, DevelopmentOrderOperationLedger.EventMaxBytes));
 
+    // This is a profile check for journal/evidence correlation, not live
+    // authority. Real dispatch still requires independent current observation.
+    internal static void RequireProfile(DevelopmentOrderApproval approval)
+    {
+        OrderCheck.Require(approval.BudgetPolicy.AgentSelectionEnabled, "ORDER_SELECTION_DISABLED");
+        if (approval.BudgetPolicy.StatusProfile)
+        {
+            OrderStatusAuthority.RequireIdentity(approval.Binding);
+            OrderCheck.Require(approval.BudgetPolicy.Sha256 == OrderStatusAuthority.ReviewedPolicy().Sha256
+                && approval.EffectiveLimits == OrderStatusAuthority.Limits
+                && approval.Order.Sha256 == approval.Binding.OrderHash, "ORDER_STATUS_SELECTION_PROFILE");
+            return;
+        }
+        OrderCheck.Require(approval.Binding.IssueNumber == 900001 && approval.Binding.OwnerId == 42
+            && approval.Binding.OwnerLogin == "fixture-owner", "ORDER_SELECTION_OFFLINE_ONLY");
+    }
+
     internal static OrderSelectionIntent Create(DevelopmentOrderClaim claim, DevelopmentOrderApproval approval,
         string stepId, OrderAgentCatalog catalog, string? selectorModel)
     {
-        OrderCheck.Require(claim.Binding == approval.Binding && approval.BudgetPolicy.AgentSelectionEnabled
-            && claim.Binding.IssueNumber == 900001 && claim.Binding.OwnerId == 42
-            && claim.Binding.OwnerLogin == "fixture-owner", "ORDER_SELECTION_OFFLINE_ONLY");
+        OrderCheck.Require(claim.Binding == approval.Binding, "ORDER_SELECTION_BINDING");
+        RequireProfile(approval);
+        if (approval.BudgetPolicy.StatusProfile)
+            OrderCheck.Require(selectorModel is null || selectorModel == OrderStatusAuthority.Model,
+                "ORDER_STATUS_SELECTOR_MODEL");
         var eligible = catalog.Eligible(approval, stepId);
         OrderCheck.Require(eligible.Length > 0, "ORDER_SELECTION_NO_CANDIDATE");
         if (eligible.Length == 1)
