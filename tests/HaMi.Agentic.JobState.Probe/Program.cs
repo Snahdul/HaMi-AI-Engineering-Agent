@@ -10,6 +10,12 @@ internal static class Program
 
     private static async Task<int> Main(string[] args)
     {
+        if (args.Length == 2 && args[0] == "execution-status-execution-self-test")
+        {
+            await PersistenceBridgeProbe.SelfTestStatusExecutionAsync(Path.GetFullPath(args[1]));
+            return 0;
+        }
+
         if (args.Length == 2 && args[0] == "execution-status-verifier-self-test")
         {
             await OrderStatusVerifierTests.SelfTestAsync(Path.GetFullPath(args[1]));

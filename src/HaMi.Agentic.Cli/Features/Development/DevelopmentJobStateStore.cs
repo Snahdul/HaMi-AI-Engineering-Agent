@@ -446,6 +446,7 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
         private readonly string journalPath;
         private bool freshOrder;
         private OrderOperationReservation? freshSelectionReservation;
+        private OrderOperationReservation? freshStatusReservation;
         private readonly bool orderClaim;
         private byte[]? legacyClaim;
         private readonly int issue;
@@ -1156,6 +1157,39 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
             byte[] bytes = OrderStorageJson.Encode(new ModelDispatchReceipt(imported is not null ? 3 : accepted is null ? 1 : 2,
                 claim.ArchiveHash, reservation, inputHash), DevelopmentOrderOperationLedger.EventMaxBytes);
             return (ModelDispatchPath(sequence), bytes);
+        }
+
+        // The status execution host obtains this permit exclusively in a fresh
+        // Persist callback. Recovery does not issue it. A private intent file
+        // alone cannot establish that a recovered reservation was never sent.
+        internal void AuthorizeFreshStatusDispatch(DevelopmentOrderOperationLedger acknowledged,
+            OrderOperationReservation reservation)
+        {
+            var claim = CurrentOrder ?? throw new InvalidOperationException("Order claim missing.");
+            OrderStatusAuthority.RequireIdentity(claim.Binding);
+            OrderCheck.Require(acknowledged.Pending == reservation && acknowledged.ArchiveHash == claim.ArchiveHash
+                && acknowledged.PolicyHash == claim.Binding.PolicyHash && reservation.Kind is "model" or "guest",
+                "ORDER_STATUS_DISPATCH_PENDING");
+            OrderCheck.Require(Interlocked.CompareExchange(ref freshStatusReservation, reservation, null) is null,
+                "ORDER_STATUS_DISPATCH_PREPARED");
+        }
+
+        internal void ConsumeFreshStatusDispatch(DevelopmentOrderOperationLedger acknowledged,
+            OrderOperationReservation reservation)
+        {
+            var claim = CurrentOrder ?? throw new InvalidOperationException("Order claim missing.");
+            OrderStatusAuthority.RequireIdentity(claim.Binding);
+            OrderCheck.Require(acknowledged.Pending == reservation && acknowledged.ArchiveHash == claim.ArchiveHash
+                && acknowledged.PolicyHash == claim.Binding.PolicyHash && reservation.Kind is "model" or "guest",
+                "ORDER_STATUS_DISPATCH_PENDING");
+            var prepared = Volatile.Read(ref freshStatusReservation);
+            OrderCheck.Require(prepared is not null && prepared == reservation
+                && ReferenceEquals(Interlocked.CompareExchange(ref freshStatusReservation, null, prepared), prepared),
+                "ORDER_STATUS_DISPATCH_NOT_FRESH");
+            if (reservation.Kind == "model")
+                ConsumeOrderModelDispatch(acknowledged, reservation);
+            else
+                ConsumeOrderGuestDispatch(acknowledged, reservation);
         }
 
         // This is a private once-only intent, not an outcome or fresh ack.

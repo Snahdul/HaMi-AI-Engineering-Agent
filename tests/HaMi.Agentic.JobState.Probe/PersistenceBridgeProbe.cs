@@ -4829,7 +4829,7 @@ internal static partial class PersistenceBridgeProbe
             CancellationToken cancellationToken = default, FailedPairHandover? importSource = null,
             OrderGitBaseline? importBaseline = null, bool liveImport = false, bool inspectHistoricalCorrection = false,
             bool formatterDiagnostics = false, DevelopmentOrderApproval? selectionApproval = null,
-            OrderAgentCatalog? selectionCatalog = null)
+            OrderAgentCatalog? selectionCatalog = null, bool statusExecution = false)
         {
             OrderCheck.Require(!formatterDiagnostics || importSource is not null
                 && (!liveImport || FailedPairImport.IsAutonomousLiveBinding(claim.Binding)),
@@ -4865,7 +4865,7 @@ internal static partial class PersistenceBridgeProbe
                     && policy.AgentSelectionEnabled && acceptance is null && importSource is null
                     && modelScenario == calculatorScenario && !softScenario && !liveImport
                     && !inspectHistoricalCorrection && !formatterDiagnostics, "ORDER_SELECTION_ACTOR_PROFILE");
-                ConfigureSelectionFixture(owner, selectionApproval!, selectionCatalog!, root, calculatorScenario);
+                ConfigureSelectionFixture(owner, selectionApproval!, selectionCatalog!, root, calculatorScenario, statusExecution);
                 if (!calculatorScenario)
                     return;
             }

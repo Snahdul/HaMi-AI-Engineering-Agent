@@ -50,6 +50,58 @@ internal static class OrderStatusVerifier
         return claim;
     }
 
+    internal static OrderRequiredOperation[] RequiredAfter(string step, string kind) => (step, kind) switch
+    {
+        ("S01", "model") => [new("S01", "guest", 420), new("S02", "model", 90), new("S02", "guest", 420), new("FINAL", "guest", 420)],
+        ("S01", "guest") => [new("S02", "model", 90), new("S02", "guest", 420), new("FINAL", "guest", 420)],
+        ("S02", "model") => [new("S02", "guest", 420), new("FINAL", "guest", 420)],
+        ("S02", "guest") => [new("FINAL", "guest", 420)],
+        ("FINAL", "guest") => [],
+        _ => throw new InvalidOperationException("ORDER_STATUS_REQUIRED_WORK")
+    };
+
+    // Generation uses only the accepted predecessor, with the exact selection
+    // continuation. No unreviewed baseline contents or caller supplied source.
+    internal static OrderAssignment RequireGenerationOrigin(DevelopmentJobStateStore.Lease owner,
+        OrderStatusVerificationContext context, string step)
+    {
+        var claim = RequireProfile(owner, context);
+        var before = context.Before;
+        OrderCheck.Require(before.Pending is null && before.AcceptedOrder is null && before.CurrentLimits == OrderStatusAuthority.Limits
+            && before.AgentSelectionEnabled && before.ImportedS01 is null && context.Formatter is null,
+            "ORDER_STATUS_GENERATION_ORIGIN");
+        bool first = step == "S01";
+        OrderCheck.Require((first && context.Projection is null
+            && DevelopmentOrderWorkflow.Select(claim, before) == OrderWorkflowAction.GenerateCalculator)
+            || (step == "S02" && context.Projection is not null
+                && DevelopmentOrderWorkflow.Select(claim, before) == OrderWorkflowAction.GenerateFormatter),
+            "ORDER_STATUS_GENERATION_ORIGIN");
+        DevelopmentOrderOperationLedger origin;
+        if (first)
+            origin = new DevelopmentOrderOperationLedger().Start(new(1, claim.ArchiveHash, before.StartedUtcTicks),
+                claim.ArchiveHash, context.Approval.EffectiveLimits, context.Approval.BudgetPolicy);
+        else
+        {
+            var history = context.Projection ?? throw new InvalidOperationException("ORDER_STATUS_PROJECTION_HISTORY");
+            var historical = context with { Before = history.Model, Projection = null };
+            var guest = RequireCompletedGuest(owner, historical, "S01", history.Guest, history.Observed);
+            var accepted = history.Accepted.AcceptedS01 ?? throw new InvalidOperationException("ORDER_STATUS_PROJECTION_HISTORY");
+            OrderCheck.Require(history.Accepted == history.Guest.AcceptS01(claim, accepted)
+                && guest.ReportHash == accepted.GuestReportHash && before.AcceptedS01 == accepted,
+                "ORDER_STATUS_PROJECTION_HISTORY");
+            origin = history.Accepted;
+        }
+        var selected = before.SelectionFor(step) ?? throw new InvalidOperationException("ORDER_SELECTION_REQUIRED");
+        owner.RequireOrderSelectionRecord(context.Approval, context.Catalog, selected);
+        OrderCheck.Require(first ? selected.Reservation is { ReservedSeconds: 90 } : selected.Reservation is null,
+            "ORDER_STATUS_GENERATION_SELECTION");
+        var pending = selected.Reservation is { } reserved
+            ? origin.Reserve(claim.JobId, context.Approval.EffectiveLimits, reserved) : origin;
+        OrderCheck.Require(before == pending.RecordSelection(claim, context.Approval, context.Catalog, selected),
+            "ORDER_STATUS_GENERATION_HISTORY");
+        return selected.Decision.Assignment;
+    }
+
     // Fixed file names and embedded, host-reviewed resources only. S02 and
     // FINAL use the original protected, accepted S01 bytes, not a model's
     // proposed replacement. No repository path or program name from a model.

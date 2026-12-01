@@ -41,15 +41,16 @@ internal static partial class PersistenceBridgeProbe
         private Action? selectionReadback;
 
         private void ConfigureSelectionFixture(DevelopmentJobStateStore.Lease owner,
-            DevelopmentOrderApproval approval, OrderAgentCatalog catalog, string root, bool pairExecution)
+            DevelopmentOrderApproval approval, OrderAgentCatalog catalog, string root, bool pairExecution, bool statusExecution)
         {
             OrderCheck.Require(archive == DevelopmentOrderArchive.From(approval) && archive.Binding == claim.Binding
                 && limits == approval.EffectiveLimits && policy.Sha256 == approval.BudgetPolicy.Sha256
-                && (!policy.StatusProfile || !pairExecution), "ORDER_SELECTION_ACTOR_PROFILE");
+                && (!policy.StatusProfile || !pairExecution) && (!statusExecution || policy.StatusProfile && !pairExecution),
+                "ORDER_SELECTION_ACTOR_PROFILE");
             owner.RequireOrderSelectionCatalog(approval, catalog);
 
             void RequireStage(BridgeState view, string step) => OrderCheck.Require(
-                step == "S01" && view.Stage == 1 || pairExecution && step == "S02" && view.Stage == 8
+                step == "S01" && view.Stage == 1 || (pairExecution || statusExecution) && step == "S02" && view.Stage == 8
                     && view.Ledger.AcceptedS01 is not null, "ORDER_SELECTION_FIXTURE_STEP");
 
             BridgeState? FoldSelection(BridgeState previous, string evt)
@@ -91,6 +92,8 @@ internal static partial class PersistenceBridgeProbe
                     owner.RequireOrderSelectionRecord(approval, catalog, calculatorSelection);
                 if (state.Ledger.S02Selection is { } formatterSelection)
                     owner.RequireOrderSelectionRecord(approval, catalog, formatterSelection);
+                if (statusExecution && state.Stage != 0)
+                    RequireStatusReadback(owner, approval, catalog, state);
                 if (pairExecution && state.Ledger.AcceptedS01 is { } calculator)
                 {
                     // Read the exact acceptance view, not the current ledger
@@ -160,10 +163,14 @@ internal static partial class PersistenceBridgeProbe
                         var start = DevelopmentOrderOperationLedger.DecodeStart(evt);
                         return previous with { Stage = 1, Ledger = previous.Ledger.Start(start, claim.ArchiveHash, limits, policy) };
                     }
-                    return FoldSelection(previous, evt) ?? throw new InvalidOperationException("ORDER_SELECTION_EVENT");
+                    return FoldSelection(previous, evt) ?? (statusExecution
+                        ? FoldStatus(owner, approval, catalog, previous, evt)
+                        : throw new InvalidOperationException("ORDER_SELECTION_EVENT"));
                 }
                 Recover<string>(evt => state = Fold(state, evt));
                 Recover<RecoveryCompleted>(_ => recovered = true);
+                if (statusExecution)
+                    ConfigureStatusCommands(owner, approval, catalog, Handle, Fold);
                 Command<ReadState>(_ => Handle(() => Sender.Tell(state)));
                 Command<Advance>(command => Handle(() =>
                 {
@@ -419,12 +426,12 @@ internal static partial class PersistenceBridgeProbe
     }
 
     private static IActorRef SelectionFixtureActor(OrderJournalHost host, DevelopmentJobStateStore.Lease owner,
-        string root, DevelopmentOrderApproval approval, OrderAgentCatalog catalog, bool pairExecution = false)
+        string root, DevelopmentOrderApproval approval, OrderAgentCatalog catalog, bool pairExecution = false, bool statusExecution = false)
     {
         var claim = owner.CurrentOrder ?? throw new InvalidOperationException("Claim missing.");
         var archive = owner.RequireArchivedOrder();
         return host.System.ActorOf(Props.Create(() => new BridgeActor(claim, archive, archive.EffectiveLimits,
             approval.BudgetPolicy, owner, pairExecution, false, pairExecution, root, null, null, CancellationToken.None,
-            null, null, false, false, false, approval, catalog)), "bridge");
+            null, null, false, false, false, approval, catalog, statusExecution)), "bridge");
     }
 }

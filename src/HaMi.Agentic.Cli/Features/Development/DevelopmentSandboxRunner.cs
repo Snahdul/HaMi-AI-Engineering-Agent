@@ -136,9 +136,12 @@ internal static class DevelopmentSandboxRunner
         DevelopmentOrderOperationLedger? completedFormatterModel = null,
         DevelopmentOrderOperationLedger? acceptedCalculatorLedger = null, OrderFormatterInputs? formatterInputs = null,
         OrderPairHistory? pairHistory = null, OrderPairObservation? pairObservation = null,
-        ImportedGuestVerificationContext? imported = null)
+        ImportedGuestVerificationContext? imported = null, OrderStatusVerificationContext? status = null)
     {
-        OrderCheck.Require(owner.CurrentOrder?.Binding.IssueNumber != OrderStatusContract.Issue,
+        bool statusOrder = owner.CurrentOrder?.Binding.IssueNumber == OrderStatusContract.Issue;
+        OrderCheck.Require(statusOrder == (status is not null)
+            && (status is null || imported is null && completedCalculatorModel is null && completedFormatterModel is null
+                && acceptedCalculatorLedger is null && formatterInputs is null && pairHistory is null && pairObservation is null),
             "ORDER_STATUS_GUEST_CONTEXT");
         OrderCheck.Require((acknowledged.ImportedS01 is null) == (imported is null)
             && (imported is null || completedCalculatorModel is null && completedFormatterModel is null
@@ -147,13 +150,23 @@ internal static class DevelopmentSandboxRunner
         OrderCheck.Require((pairHistory is null) == (pairObservation is null)
             && (pairHistory is null || completedCalculatorModel is null && completedFormatterModel is null
                 && acceptedCalculatorLedger is null && formatterInputs is null)
-            && (acknowledged.AcceptedS02 is null || pairHistory is not null), "ORDER_FINAL_VERIFIER_CONTEXT");
+            && (acknowledged.AcceptedS02 is null || pairHistory is not null || status is not null), "ORDER_FINAL_VERIFIER_CONTEXT");
         OrderCheck.Require(completedFormatterModel is null
             ? acceptedCalculatorLedger is null && formatterInputs is null
             : completedCalculatorModel is null && acceptedCalculatorLedger is not null && formatterInputs is not null,
             "ORDER_VERIFIER_CONTEXT");
         using var deadline = DevelopmentOrderDispatchDeadline.Start(acknowledged, reservation, cancellationToken);
         string? verifier = null;
+        if (status is not null)
+        {
+            var statusClaim = owner.CurrentOrder ?? throw new InvalidOperationException("Order claim missing.");
+            var admission = DevelopmentOrderAdmission.Decide(statusClaim, status.Before, reservation,
+                OrderStatusVerifier.RequiredAfter(reservation.Step, "guest"));
+            OrderCheck.Require(acknowledged == admission.Ledger && acknowledged.Pending == reservation,
+                "ORDER_STATUS_GUEST_ACK");
+            OrderStatusVerifier.RequireGuestSnapshot(owner, status, reservation, source);
+            verifier = OrderStatusVerifier.Id(reservation.Step);
+        }
         if (imported is not null)
         {
             var importedClaim = owner.CurrentOrder ?? throw new InvalidOperationException("Order claim missing.");
@@ -204,7 +217,10 @@ internal static class DevelopmentSandboxRunner
         // Consume once in the private job root, independently of any chosen
         // output directory. Failure after this point must never redispatch.
         _ = deadline.Limit(TimeSpan.FromSeconds(1));
-        owner.ConsumeOrderGuestDispatch(acknowledged, reservation);
+        if (status is not null)
+            owner.ConsumeFreshStatusDispatch(acknowledged, reservation);
+        else
+            owner.ConsumeOrderGuestDispatch(acknowledged, reservation);
         SandboxRunResult result = await RunCoreAsync(repo, source, "Demo.csproj", "run", resultsDirectory, phaseObserver, reservation,
             (limit, token, arguments) => transport(limit, token, arguments, safety), deadline, safety,
             verifier: verifier, formatterDiagnostics: imported?.Import.UseFormatterDiagnostic == true && reservation.Step == "S02");
@@ -280,7 +296,8 @@ internal static class DevelopmentSandboxRunner
         OrderCheck.Require(verifier is null || mode == "run" && project == "Demo.csproj"
             && (verifier == DevelopmentOrderCalculatorVerifier.Id && reservation is { Step: "S01", Kind: "guest" }
                 || verifier == DevelopmentOrderFormatterVerifier.Id && reservation is { Step: "S02", Kind: "guest" }
-                || verifier == DevelopmentOrderIntegrationVerifier.Id && reservation is { Step: "FINAL", Kind: "guest" }),
+                || verifier == DevelopmentOrderIntegrationVerifier.Id && reservation is { Step: "FINAL", Kind: "guest" }
+                || reservation is { Kind: "guest" } statusReservation && verifier == OrderStatusVerifier.Id(statusReservation.Step)),
             "ORDER_VERIFIER_MODE");
         Task<SandboxProcess> InvokeAsync(TimeSpan limit, params string[] arguments) =>
             transport(deadline?.Limit(limit) ?? limit, deadline?.Token ?? CancellationToken.None, arguments);
@@ -513,6 +530,9 @@ internal static class DevelopmentSandboxRunner
                         DevelopmentOrderCalculatorVerifier.Id => DevelopmentOrderCalculatorVerifier.MatchesOutput(checkedCode.Output, checkedCode.Error),
                         DevelopmentOrderFormatterVerifier.Id => DevelopmentOrderFormatterVerifier.MatchesOutput(checkedCode.Output, checkedCode.Error),
                         DevelopmentOrderIntegrationVerifier.Id => DevelopmentOrderIntegrationVerifier.MatchesOutput(checkedCode.Output, checkedCode.Error),
+                        OrderStatusVerifier.ProjectionId => OrderStatusVerifier.MatchesOutput("S01", checkedCode.Output, checkedCode.Error),
+                        OrderStatusVerifier.FormatterId => OrderStatusVerifier.MatchesOutput("S02", checkedCode.Output, checkedCode.Error),
+                        OrderStatusVerifier.FinalId => OrderStatusVerifier.MatchesOutput("FINAL", checkedCode.Output, checkedCode.Error),
                         _ => false
                     };
                     if (matches)
@@ -522,6 +542,7 @@ internal static class DevelopmentSandboxRunner
                         {
                             DevelopmentOrderCalculatorVerifier.Id => "ORDER_CALCULATOR_VERIFIER_STDOUT",
                             DevelopmentOrderFormatterVerifier.Id => "ORDER_FORMATTER_VERIFIER_STDOUT",
+                            OrderStatusVerifier.ProjectionId or OrderStatusVerifier.FormatterId or OrderStatusVerifier.FinalId => "ORDER_STATUS_VERIFIER_STDOUT",
                             _ => "ORDER_FINAL_VERIFIER_STDOUT"
                         };
                 }
