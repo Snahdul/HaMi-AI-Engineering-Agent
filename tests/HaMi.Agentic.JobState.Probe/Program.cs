@@ -25,6 +25,10 @@ internal static class Program
             return await PairAcceptanceEntry.TestImportStorageAsync(args[1], args[2], args[3],
                 knownFailure: args[0] == "pair-acceptance-74-import-failure-self-test");
 
+        if (args.Length == 4 && args[0] is "autonomous-correction-journal-success" or "autonomous-correction-journal-abort")
+            return await PairAcceptanceEntry.TestImportStorageAsync(args[1], args[2], args[3], true, true,
+                args[0] == "autonomous-correction-journal-abort");
+
         // Inspect only the historical, interrupted Issue #73 acceptance.
         if (args.Length == 5 && args[0] is "pair-acceptance-73-inspect" or "pair-acceptance-73-abandon")
             return await PersistenceBridgeProbe.InspectInterruptedPairAsync(args[1], args[2], args[3], args[4],

@@ -73,7 +73,11 @@ internal sealed class DevelopmentOrderBudgetPolicy
         ValidateEffective(result);
         OrderCheck.Require(order.ImportsAcceptedCalculator == (result.S01Models == 0)
             && (result.S01Models != 0 || Defaults == Maximums && result == Defaults
-                && FailedPairImport.IsCorrectionBudget(result) && FinalVerificationSeconds == 420
+                && (FailedPairImport.IsCorrectionBudget(result)
+                    || root.GetProperty("issueNumber").GetInt32() == FailedPairImport.AutonomousFixtureIssue
+                        && FailedPairImport.IsAutonomousCorrectionBudget(result)
+                        && Sha256 == FailedPairImport.ReviewedAutonomousPolicy().Sha256)
+                && FinalVerificationSeconds == 420
                 && SafetyReserveSeconds == 150), "ORDER_IMPORTED_PREDECESSOR_POLICY");
         return result;
     }
