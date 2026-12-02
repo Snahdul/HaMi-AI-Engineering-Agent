@@ -76,10 +76,7 @@ def timestamp(value):
     return datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
-def checkout_sha(log, step, pr):
-    # The pinned checkout action prints git log -1 --format=%H before
-    # any candidate test executes. Only accept that exact command/output
-    # inside the API-reported checkout step's time window.
+def step_lines(log, step):
     start, end = timestamp(step["started_at"]), timestamp(step["completed_at"])
     require(start <= end)
     lines = []
@@ -94,6 +91,14 @@ def checkout_sha(log, step, pr):
         # API step timestamps have second precision.
         if start <= time < end + datetime.timedelta(seconds=1):
             lines.append(message)
+    return lines
+
+
+def checkout_sha(log, step, pr):
+    # The pinned checkout action prints git log -1 --format=%H before
+    # any candidate test executes. Only accept that exact command/output
+    # inside the API-reported checkout step's time window.
+    lines = step_lines(log, step)
     checkout = f"[command]/usr/bin/git checkout --progress --force refs/remotes/pull/{pr}/merge"
     command = "[command]/usr/bin/git log -1 --format=%H"
     require(lines.count(checkout) == 1 and lines.count(command) == 1)
@@ -102,6 +107,20 @@ def checkout_sha(log, step, pr):
     result = lines[index + 1]
     require(sha(result))
     return result
+
+
+def require_full_probe(log, step):
+    # A successful job or step alone must never turn a selective probe
+    # invocation into a full reference. Bind the execution markers to the
+    # actual probe step, not the separate platform-contract or other steps.
+    lines = step_lines(log, step)
+    starts = [line for line in lines if line.startswith("PROBE_START:")]
+    passes = [line for line in lines if line.startswith("PROBE_PASS:")]
+    require(starts == ["PROBE_START: full"]
+            and len(passes) == 1
+            and re.fullmatch(r"PROBE_PASS: full; elapsedMs=[0-9]+", passes[0]) is not None
+            and lines.index(starts[0]) < lines.index(passes[0])
+            and not any(line.startswith("PROBE_SELECTION_PASS:") for line in lines))
 
 
 def reviewed_infrastructure(entries):
@@ -169,7 +188,12 @@ def observe(run_id, pr_number, api):
                     if step["name"] not in OPTIONAL_STEPS))
         stage = "checkout-log"
         checkout = next(step for step in steps if step["name"] == "Checkout source")
-        merge = checkout_sha(api(f"{prefix}/actions/jobs/{job['id']}/logs", raw=True), checkout, pr_number)
+        log = api(f"{prefix}/actions/jobs/{job['id']}/logs", raw=True)
+        merge = checkout_sha(log, checkout, pr_number)
+        stage = "full-probe-evidence"
+        probe = next(step for step in steps if step["name"] ==
+                     "Verify exclusive developer job ownership across processes (offline)")
+        require_full_probe(log, probe)
         stage = "merge-api"
         commit = api(f"{prefix}/git/commits/{merge}")
         stage = "merge-identity"
@@ -336,11 +360,16 @@ def self_test():
     steps = [{"name": name, "status": "completed", "conclusion": "success",
               "started_at": "2026-01-01T10:00:00Z",
               "completed_at": "2026-01-01T10:00:01Z"} for name in FULL_STEPS]
+    probe_step = next(step for step in steps if step["name"] ==
+                      "Verify exclusive developer job ownership across processes (offline)")
+    probe_step.update(started_at="2026-01-01T10:01:00Z", completed_at="2026-01-01T10:01:05Z")
     jobs = {"total_count": 1, "jobs": [{"id": 30, "run_id": 10, "run_attempt": 1,
             "name": "Draft Linux build", "status": "completed", "conclusion": "success", "steps": steps}]}
     log = "\n".join(("2026-01-01T10:00:00.1Z [command]/usr/bin/git checkout --progress --force refs/remotes/pull/7/merge",
                      "2026-01-01T10:00:00.2Z [command]/usr/bin/git log -1 --format=%H",
-                     "2026-01-01T10:00:00.3Z " + merge))
+                     "2026-01-01T10:00:00.3Z " + merge,
+                     "2026-01-01T10:01:00.1Z PROBE_START: full",
+                     "2026-01-01T10:01:04.9Z PROBE_PASS: full; elapsedMs=4800"))
     infrastructure = {"truncated": False, "tree": [
         {"path": name, "mode": "040000" if name in (".github", "scripts") else "100644",
          "type": "tree" if name in (".github", "scripts") else "blob", "sha": "f" * 40}
@@ -391,6 +420,17 @@ def self_test():
              "infrastructure-identity", "invalid-evidence")
     rejected(lambda data: data[f"{prefix}/git/trees/{tree}"].update(truncated=True))
     rejected(lambda data: data.pop(l), "checkout-log", "missing-field")
+    rejected(lambda data: data.update({l: log.replace("PROBE_PASS: full", "PROBE_PASS: budget-rules")}),
+             "full-probe-evidence", "invalid-evidence")
+    rejected(lambda data: data.update({l: log.replace("PROBE_START: full", "PROBE_START: budget-rules")}),
+             "full-probe-evidence", "invalid-evidence")
+    rejected(lambda data: data.update({l: log.replace("10:01:04.9Z", "10:02:04.9Z")}),
+             "full-probe-evidence", "invalid-evidence")
+    rejected(lambda data: data.update({l: log + "\n2026-01-01T10:01:05.0Z PROBE_SELECTION_PASS: budget-rules"}),
+             "full-probe-evidence", "invalid-evidence")
+    rejected(lambda data: data.update({l: log + "\n2026-01-01T10:01:05.0Z PROBE_PASS: full; elapsedMs=4800"}),
+             "full-probe-evidence", "invalid-evidence")
+    print("PASS: selective, missing, duplicate and out-of-step probe evidence cannot qualify as Full.")
 
     def unavailable(endpoint, raw=False):
         raise subprocess.CalledProcessError(1, ["gh"], output=b"fixture-secret")
