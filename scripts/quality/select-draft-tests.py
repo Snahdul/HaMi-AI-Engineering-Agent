@@ -119,27 +119,61 @@ def self_test():
 # The matrix is deliberately small: shared/production/security paths, additions,
 # deletions, renames and unreviewed changes are full until reviewed explicitly.
 PROBE_GROUPS = (
-    "profile-abandonment", "ownership", "model-dispatch", "guest-capture",
+    "profile-contract", "budget-rules", "profile-abandonment", "ownership",
+    "model-dispatch", "guest-capture",
     "journal-core", "journal-model", "journal-formatter", "journal-final",
     "journal-admission", "journal-efficiency",
 )
 
 
 def shadow_plan(changes, matrix):
+    dimensions = {}
+
     def result(reason, groups=PROBE_GROUPS, profile=FULL):
+        # Platform candidates describe the reviewed scope, not skip permission.
+        # Unknown or malformed metadata cannot narrow either platform.
+        platforms = {
+            "linux": list(groups),
+            "windows": [g for g in groups
+                        if profile == FULL or dimensions.get(g, {}).get("platform") != "independent"]
+        }
         return {"mode": "shadow", "profile": profile, "reason": reason,
+                "groupDimensions": dimensions,
+                "platformCandidates": platforms,
                 "groups": list(groups),
                 "omittedGroups": [g for g in PROBE_GROUPS if g not in groups],
                 "mandatory": ["existing-ci-gates", "build", "analyzers",
                               "changed-file-formatter", "development-self-test"]}
 
     if (not isinstance(matrix, dict)
-            or set(matrix) != {"schemaVersion", "groups", "paths"}
+            or set(matrix) != {"schemaVersion", "groups", "groupDimensions", "paths"}
             or type(matrix["schemaVersion"]) is not int
-            or matrix["schemaVersion"] != 1
+            or matrix["schemaVersion"] != 2
             or matrix["groups"] != list(PROBE_GROUPS)
+            or not isinstance(matrix["groupDimensions"], dict)
+            or set(matrix["groupDimensions"]) != set(PROBE_GROUPS)
             or not isinstance(matrix["paths"], dict)):
         return result("invalid-matrix")
+
+    def labels(values, allowed=None):
+        return (isinstance(values, list) and bool(values)
+                and all(isinstance(v, str) and bool(re.fullmatch(r"[a-z][a-z0-9-]*", v))
+                        and (allowed is None or v in allowed) for v in values)
+                and len(set(values)) == len(values))
+
+    for entry in matrix["groupDimensions"].values():
+        if (not isinstance(entry, dict)
+                or set(entry) != {"responsibilities", "testKinds", "platform", "concerns"}
+                or not labels(entry["responsibilities"], {"developer", "execution-platform", "application"})
+                or not labels(entry["testKinds"], {"unit", "component", "integration", "platform",
+                                                  "end-to-end", "acceptance"})
+                or entry["platform"] not in ("independent", "linux-windows")
+                or not labels(entry["concerns"])
+                or (entry["platform"] == "independent"
+                    and any(kind in ("integration", "platform", "end-to-end", "acceptance")
+                            for kind in entry["testKinds"]))):
+            return result("invalid-matrix")
+
     for path, entry in matrix["paths"].items():
         if (not isinstance(path, str) or not path or "\\" in path
                 or any(part in ("", ".", "..") for part in path.split("/"))
@@ -153,6 +187,7 @@ def shadow_plan(changes, matrix):
                 or len(set(entry["groups"])) != len(entry["groups"])
                 or not isinstance(entry["reason"], str) or not entry["reason"]):
             return result("invalid-matrix")
+    dimensions = matrix["groupDimensions"]
     if not isinstance(changes, list) or not changes:
         return result("missing-or-empty-diff")
     selected = set()
@@ -177,7 +212,7 @@ def shadow_plan(changes, matrix):
 def shadow_self_test():
     import copy
     matrix = json.loads(Path(__file__).with_name(
-        "draft-test-impact.v1.json").read_text(encoding="utf-8"))
+        "draft-test-impact.v2.json").read_text(encoding="utf-8"))
     path = DEV + "DevelopmentOrderOperationLedgerTests.cs"
 
     def require(condition):
@@ -192,7 +227,27 @@ def shadow_self_test():
     plan = shadow_plan([("M", path)], matrix)
     require(plan["profile"] == "groups")
     require(plan["groups"] == [g for g in PROBE_GROUPS if g.startswith("journal-")])
-    require(len(plan["omittedGroups"]) == 4 and "existing-ci-gates" in plan["mandatory"])
+    require(len(plan["omittedGroups"]) == 6 and "existing-ci-gates" in plan["mandatory"])
+    budget_path = "tests/HaMi.Agentic.JobState.Probe/AutonomousCorrectionBudgetProbe.cs"
+    admission_path = "tests/HaMi.Agentic.JobState.Probe/AutonomousCorrectionAdmissionProbe.cs"
+    budget = shadow_plan([("M", budget_path), ("M", admission_path)], matrix)
+    require(budget["groups"] == ["budget-rules"] and budget["profile"] == "groups")
+    require(budget["platformCandidates"] == {"linux": ["budget-rules"], "windows": []})
+    require(budget["groupDimensions"]["budget-rules"]["responsibilities"] == ["execution-platform"])
+    require(shadow_plan([("M", path), ("M", budget_path)], matrix)["groups"]
+            == ["budget-rules"] + plan["groups"])
+    require_full([("A", budget_path)])
+    require_full([("M", budget_path), ("M", DEV + "DevelopmentOrderBudgetPolicy.cs")])
+    for key, value in (("responsibilities", ["unknown"]), ("testKinds", ["integration"]),
+                       ("platform", "unknown"), ("concerns", [])):
+        broken = copy.deepcopy(matrix)
+        broken["groupDimensions"]["budget-rules"][key] = value
+        require_full([("M", budget_path)], broken)
+        require(shadow_plan([("M", budget_path)], broken)["platformCandidates"]
+                == {"linux": list(PROBE_GROUPS), "windows": list(PROBE_GROUPS)})
+    missing = copy.deepcopy(matrix)
+    del missing["groupDimensions"]["budget-rules"]
+    require_full([("M", budget_path)], missing)
     # Synthetic second mapping tests deterministic dependency union, not an
     # additional production allowlist entry.
     fixture = copy.deepcopy(matrix)
@@ -207,14 +262,14 @@ def shadow_self_test():
         require_full([(status, path)])
     for other in ("global.json", "Directory.Build.props", "Directory.Packages.props",
                   ".github/workflows/dotnet.yml", "scripts/quality/select-draft-tests.py",
-                  "scripts/quality/draft-test-impact.v1.json",
+                  "scripts/quality/draft-test-impact.v2.json",
                   DEV + "DevelopmentOrderOperationLedger.cs",
                   DEV + "DevelopmentOrderBudgetPolicy.cs",
                   DEV + "DevelopmentAiGenerator.cs",
                   "tests/HaMi.Agentic.JobState.Probe/Program.cs",
                   "unknown.cs", path + "\n"):
         require_full([("M", path), ("M", other)])
-    for key, value in (("schemaVersion", 2), ("schemaVersion", True),
+    for key, value in (("schemaVersion", 1), ("schemaVersion", True),
                        ("groups", []), ("paths", [])):
         broken = copy.deepcopy(matrix)
         broken[key] = value
@@ -287,7 +342,7 @@ def cumulative_shadow_plan(event_name, event, current_merge, reference, read_git
         if (not trusted or trusted != inspect("ls-tree", "-z", reference["merge"], "--", *TRUSTED_PATHS)
                 or trusted != inspect("ls-tree", "-z", current_merge, "--", *TRUSTED_PATHS)):
             return fallback("quality-infrastructure-changed")
-        matrix = json.loads(inspect("show", base + ":scripts/quality/draft-test-impact.v1.json"))
+        matrix = json.loads(inspect("show", base + ":scripts/quality/draft-test-impact.v2.json"))
         raw = inspect("diff", "--raw", "--no-abbrev", "--no-renames", "--no-ext-diff",
                       "--no-textconv", "-z", reference["merge"], current_merge, "--")
         if not raw or not raw.endswith(b"\0"):
@@ -423,7 +478,7 @@ def observe_shadow_environment(reference_text):
 def cumulative_self_test():
     import copy
     import tempfile
-    matrix = Path(__file__).with_name("draft-test-impact.v1.json").read_bytes()
+    matrix = Path(__file__).with_name("draft-test-impact.v2.json").read_bytes()
     path = DEV + "DevelopmentOrderOperationLedgerTests.cs"
 
     def require(condition):
@@ -461,7 +516,7 @@ def cumulative_self_test():
         write(path, b"baseline\n")
         write("unknown.txt", b"baseline\n")
         write(".github/workflows/dotnet.yml", b"fixture workflow\n")
-        write("scripts/quality/draft-test-impact.v1.json", matrix)
+        write("scripts/quality/draft-test-impact.v2.json", matrix)
         for name in ("select-draft-tests.py", "draft-ci-reference.py"):
             write("scripts/quality/" + name, Path(__file__).with_name(name).read_bytes())
         base = commit("base")

@@ -1,0 +1,231 @@
+{
+  "schemaVersion": 2,
+  "groups": [
+    "profile-contract",
+    "budget-rules",
+    "profile-abandonment",
+    "ownership",
+    "model-dispatch",
+    "guest-capture",
+    "journal-core",
+    "journal-model",
+    "journal-formatter",
+    "journal-final",
+    "journal-admission",
+    "journal-efficiency"
+  ],
+  "groupDimensions": {
+    "profile-contract": {
+      "responsibilities": [
+        "developer",
+        "execution-platform"
+      ],
+      "testKinds": [
+        "component"
+      ],
+      "platform": "independent",
+      "concerns": [
+        "assignment",
+        "approval-binding",
+        "budget",
+        "model-configuration"
+      ]
+    },
+    "budget-rules": {
+      "responsibilities": [
+        "execution-platform"
+      ],
+      "testKinds": [
+        "unit",
+        "component"
+      ],
+      "platform": "independent",
+      "concerns": [
+        "budget",
+        "admission",
+        "ledger-fold"
+      ]
+    },
+    "profile-abandonment": {
+      "responsibilities": [
+        "execution-platform"
+      ],
+      "testKinds": [
+        "integration"
+      ],
+      "platform": "linux-windows",
+      "concerns": [
+        "abandonment",
+        "registry",
+        "protected-storage"
+      ]
+    },
+    "ownership": {
+      "responsibilities": [
+        "execution-platform"
+      ],
+      "testKinds": [
+        "integration",
+        "platform"
+      ],
+      "platform": "linux-windows",
+      "concerns": [
+        "ownership",
+        "process",
+        "filesystem",
+        "cleanup"
+      ]
+    },
+    "model-dispatch": {
+      "responsibilities": [
+        "developer",
+        "execution-platform"
+      ],
+      "testKinds": [
+        "component",
+        "integration"
+      ],
+      "platform": "linux-windows",
+      "concerns": [
+        "model-adapter",
+        "dispatch",
+        "protected-evidence"
+      ]
+    },
+    "guest-capture": {
+      "responsibilities": [
+        "execution-platform"
+      ],
+      "testKinds": [
+        "integration"
+      ],
+      "platform": "linux-windows",
+      "concerns": [
+        "sandbox",
+        "guest-report",
+        "protected-storage",
+        "cleanup"
+      ]
+    },
+    "journal-core": {
+      "responsibilities": [
+        "execution-platform"
+      ],
+      "testKinds": [
+        "integration",
+        "platform"
+      ],
+      "platform": "linux-windows",
+      "concerns": [
+        "persistence",
+        "native-sqlite",
+        "recovery",
+        "ownership"
+      ]
+    },
+    "journal-model": {
+      "responsibilities": [
+        "developer",
+        "execution-platform"
+      ],
+      "testKinds": [
+        "integration"
+      ],
+      "platform": "linux-windows",
+      "concerns": [
+        "model-dispatch",
+        "persistence",
+        "recovery",
+        "evidence"
+      ]
+    },
+    "journal-formatter": {
+      "responsibilities": [
+        "developer",
+        "execution-platform"
+      ],
+      "testKinds": [
+        "integration"
+      ],
+      "platform": "linux-windows",
+      "concerns": [
+        "formatter-verification",
+        "git-fixture",
+        "persistence",
+        "recovery"
+      ]
+    },
+    "journal-final": {
+      "responsibilities": [
+        "developer",
+        "execution-platform"
+      ],
+      "testKinds": [
+        "integration"
+      ],
+      "platform": "linux-windows",
+      "concerns": [
+        "final-verification",
+        "git-fixture",
+        "persistence",
+        "recovery"
+      ]
+    },
+    "journal-admission": {
+      "responsibilities": [
+        "execution-platform"
+      ],
+      "testKinds": [
+        "integration"
+      ],
+      "platform": "linux-windows",
+      "concerns": [
+        "budget",
+        "admission",
+        "git-fixture",
+        "persistence",
+        "recovery"
+      ]
+    },
+    "journal-efficiency": {
+      "responsibilities": [
+        "execution-platform"
+      ],
+      "testKinds": [
+        "integration"
+      ],
+      "platform": "linux-windows",
+      "concerns": [
+        "recovery",
+        "efficiency",
+        "git-fixture",
+        "persistence"
+      ]
+    }
+  },
+  "paths": {
+    "src/HaMi.Agentic.Cli/Features/Development/DevelopmentOrderOperationLedgerTests.cs": {
+      "groups": [
+        "journal-core",
+        "journal-model",
+        "journal-formatter",
+        "journal-final",
+        "journal-admission",
+        "journal-efficiency"
+      ],
+      "reason": "Test-only reducer fixtures; journal replay, reservation, evidence, budget and acceptance depend on the same ledger. Retain the complete CLI development self-test."
+    },
+    "tests/HaMi.Agentic.JobState.Probe/AutonomousCorrectionBudgetProbe.cs": {
+      "groups": [
+        "budget-rules"
+      ],
+      "reason": "Test-only reducer fixture. Called by the budget-rules group (and explicit offline operator self-test); production dependency changes remain Full."
+    },
+    "tests/HaMi.Agentic.JobState.Probe/AutonomousCorrectionAdmissionProbe.cs": {
+      "groups": [
+        "budget-rules"
+      ],
+      "reason": "Test-only reducer fixture. Called by the budget-rules group (and explicit offline operator self-test); production dependency changes remain Full."
+    }
+  }
+}

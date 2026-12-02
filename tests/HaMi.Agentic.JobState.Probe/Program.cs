@@ -287,18 +287,27 @@ internal static class Program
 
         var elapsed = Stopwatch.StartNew();
         Console.WriteLine("PROBE_START: " + (selected ?? "full"));
-        if (ProbeTestPlan.Includes(selected, ProbeTestPlan.Profile))
+        if (ProbeTestPlan.Includes(selected, ProbeTestPlan.ProfileContract))
         {
-            await ProbeTestPlan.RunGroupAsync(ProbeTestPlan.Profile, async () =>
+            await ProbeTestPlan.RunGroupAsync(ProbeTestPlan.ProfileContract, () =>
             {
                 PairAcceptanceProfile.SelfTest();
-                AutonomousCorrectionBudgetProbe.Run();
-                await PersistenceBridgeProbe.SelfTestAbandonmentAsync();
+                return Task.CompletedTask;
             });
         }
+        if (ProbeTestPlan.Includes(selected, ProbeTestPlan.BudgetRules))
+        {
+            await ProbeTestPlan.RunGroupAsync(ProbeTestPlan.BudgetRules, () =>
+            {
+                AutonomousCorrectionBudgetProbe.Run();
+                return Task.CompletedTask;
+            });
+        }
+        if (ProbeTestPlan.Includes(selected, ProbeTestPlan.Profile))
+            await ProbeTestPlan.RunGroupAsync(ProbeTestPlan.Profile, PersistenceBridgeProbe.SelfTestAbandonmentAsync);
         if (ProbeTestPlan.Includes(selected, ProbeTestPlan.Ownership))
             await ProbeTestPlan.RunGroupAsync(ProbeTestPlan.Ownership, RunOwnershipAsync);
-        if (selected is not (ProbeTestPlan.Profile or ProbeTestPlan.Ownership))
+        if (selected is not (ProbeTestPlan.ProfileContract or ProbeTestPlan.BudgetRules or ProbeTestPlan.Profile or ProbeTestPlan.Ownership))
             await PersistenceBridgeProbe.RunAsync(Prefix, Start,
                 (root, expected) => ExpectProbeAsync(root, expected, "bridge-probe"), selected);
         Console.WriteLine(FormattableString.Invariant($"PROBE_PASS: {selected ?? "full"}; elapsedMs={elapsed.ElapsedMilliseconds}"));

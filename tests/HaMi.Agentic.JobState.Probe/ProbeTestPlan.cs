@@ -2,6 +2,8 @@ using System.Diagnostics;
 
 internal static class ProbeTestPlan
 {
+    internal const string ProfileContract = "profile-contract";
+    internal const string BudgetRules = "budget-rules";
     internal const string Profile = "profile-abandonment";
     internal const string Ownership = "ownership";
     internal const string ModelDispatch = "model-dispatch";
@@ -15,7 +17,7 @@ internal static class ProbeTestPlan
 
     internal static IReadOnlyList<string> Groups { get; } =
     [
-        Profile, Ownership, ModelDispatch, GuestCapture, JournalCore, JournalModel,
+        ProfileContract, BudgetRules, Profile, Ownership, ModelDispatch, GuestCapture, JournalCore, JournalModel,
         JournalFormatter, JournalFinal, JournalAdmission, JournalEfficiency
     ];
 
