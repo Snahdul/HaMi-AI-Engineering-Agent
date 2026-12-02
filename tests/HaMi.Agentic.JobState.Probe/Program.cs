@@ -390,6 +390,7 @@ internal static class Program
                 await PersistenceBridgeProbe.SelfTestStatusSelectionJournalAsync(repo);
                 await OrderStatusVerifierTests.SelfTestAsync(repo);
                 await PersistenceBridgeProbe.SelfTestStatusExecutionAsync(repo);
+                await PersistenceBridgeProbe.SelfTestStatusExecutionAsync(repo, correction: true);
             });
         }
         if (ProbeTestPlan.Includes(selected, ProbeTestPlan.Ownership))
