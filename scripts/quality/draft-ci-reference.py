@@ -5,7 +5,11 @@ candidate-controlled interpreter, PATH, working directory or credentials.
 A single qualified run is NOT proof of complete intervening run history.
 """
 import datetime
+import hashlib
 import json
+import os
+import platform
+from pathlib import Path
 import re
 import subprocess
 import sys
@@ -107,6 +111,72 @@ def checkout_sha(log, step, pr):
     result = lines[index + 1]
     require(sha(result))
     return result
+
+
+def environment_hash(value):
+    return isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value) is not None
+
+
+def dependency_identity(assets):
+    # Exclude machine-specific restore locations. Retain the resolved target
+    # graph, package content hashes and relative project/library identities.
+    targets, libraries = assets["targets"], assets["libraries"]
+    require(isinstance(targets, dict) and bool(targets)
+            and isinstance(libraries, dict) and bool(libraries))
+    require(all(isinstance(target, dict) and bool(target)
+                and set(target) <= libraries.keys() for target in targets.values()))
+    for name, entry in libraries.items():
+        require(isinstance(name, str) and "/" in name and isinstance(entry, dict))
+        require(entry["type"] in ("package", "project"))
+        if entry["type"] == "package":
+            require(isinstance(entry["sha512"], str)
+                    and re.fullmatch(r"[A-Za-z0-9+/]{86}==", entry["sha512"]) is not None)
+        require(isinstance(entry["path"], str) and bool(entry["path"]))
+    return {"targets": targets, "libraries": libraries,
+            "projectFileDependencyGroups": assets["projectFileDependencyGroups"]}
+
+
+def fingerprint(environment, graphs):
+    return hashlib.sha256(json.dumps({"schema": 1, "environment": environment, "graphs": graphs},
+                                     sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+                          .encode("ascii")).hexdigest()
+
+
+def execution_environment():
+    # A missing runner identity or unresolved graph cannot authorize reuse.
+    require(platform.system() == "Linux" and os.environ["RUNNER_OS"] == "Linux")
+    image = [os.environ[key] for key in ("ImageOS", "ImageVersion", "RUNNER_ARCH")]
+    require(all(re.fullmatch(r"[A-Za-z0-9_.-]+", value) for value in image))
+
+    def command(*args):
+        return subprocess.check_output(args, text=True, timeout=15).strip()
+
+    sdk = command("dotnet", "--version")
+    require(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-.][A-Za-z0-9.-]+)?", sdk) is not None)
+    runtimes = []
+    for line in command("dotnet", "--list-runtimes").splitlines():
+        match = re.fullmatch(r"([A-Za-z0-9.]+) ([A-Za-z0-9.+-]+) \[.+\]", line)
+        require(match is not None)
+        runtimes.append(list(match.groups()))
+    require(bool(runtimes))
+    environment = {"runner": image, "machine": platform.machine(),
+                   "kernel": platform.release(), "sdk": sdk,
+                   "runtimes": sorted(runtimes), "git": command("git", "--version"),
+                   "python": platform.python_version()}
+    graphs = {}
+    for project in ("src/HaMi.Agentic.Cli", "tests/HaMi.Agentic.JobState.Probe"):
+        assets = json.loads((Path(project) / "obj/project.assets.json").read_text(encoding="utf-8-sig"))
+        graphs[project] = dependency_identity(assets)
+    return fingerprint(environment, graphs)
+
+
+def require_environment_identity(log, steps):
+    step = next(item for item in steps if item["name"] == "Record resolved dependency graph (no restore)")
+    markers = [line for line in step_lines(log, step) if line.startswith("HAMI_ENVIRONMENT_IDENTITY=")]
+    require(len(markers) == 1)
+    value = markers[0].split("=", 1)[1]
+    require(environment_hash(value))
+    return value
 
 
 def require_full_probe(log, step):
@@ -230,6 +300,8 @@ def observe(run_id, pr_number, api, allow_selective=False):
             selection_plan, executed = require_selective_probe(log, steps, probe)
         else:
             require_full_probe(log, probe)
+        stage = "environment-identity"
+        environment = require_environment_identity(log, steps)
         stage = "merge-api"
         commit = api(f"{prefix}/git/commits/{merge}")
         stage = "merge-identity"
@@ -246,12 +318,14 @@ def observe(run_id, pr_number, api, allow_selective=False):
                   "runId": run_id, "runNumber": run["run_number"], "jobId": job["id"],
                   "base": base, "head": head, "merge": merge, "tree": tree,
                   "profile": "full", "conclusion": "success",
+                  "environmentIdentity": environment,
                   "historyComplete": False, "historyInterrupted": None,
                   "selectionAuthorized": False}
         if selection_plan is not None:
             stage = "selective-identity"
             require(selection_plan["base"] == base and selection_plan["currentMerge"] == merge
                     and selection_plan["currentTree"] == tree
+                    and selection_plan["environmentIdentity"] == environment
                     and type(selection_plan["currentRunId"]) is int
                     and selection_plan["currentRunId"] == run_id)
             result.update(observation="selective-linux-run", profile="groups",
@@ -356,6 +430,8 @@ def observe_history(reference_id, current_id, pr_number, api, verify_selective=N
             require(proof["observation"] in ("full-linux-run", "selective-linux-run")
                     and proof["runNumber"] == number and proof["head"] == run[3]
                     and proof["base"] == reference["base"] == run[4])
+            stage = "intervening-environment-identity"
+            require(proof["environmentIdentity"] == reference["environmentIdentity"])
             if proof["observation"] == "selective-linux-run":
                 stage = "intervening-selective-coverage"
                 require(verify_selective is not None and verify_selective(reference, effective, proof) is True)
@@ -376,6 +452,7 @@ def observe_history(reference_id, current_id, pr_number, api, verify_selective=N
                 "head": reference["head"], "merge": reference["merge"],
                 "tree": reference["tree"], "currentHead": current[3],
                 "profile": "full", "conclusion": "success",
+                "environmentIdentity": reference["environmentIdentity"],
                 "historyComplete": True, "historyInterrupted": False,
                 "selectionAuthorized": False}
         if effective["runId"] != reference_id:
@@ -414,6 +491,9 @@ def self_test():
     steps = [{"name": name, "status": "completed", "conclusion": "success",
               "started_at": "2026-01-01T10:00:00Z",
               "completed_at": "2026-01-01T10:00:01Z"} for name in FULL_STEPS]
+    environment = "a" * 64
+    dependency_step = next(step for step in steps if step["name"] == "Record resolved dependency graph (no restore)")
+    dependency_step.update(started_at="2026-01-01T10:00:20Z", completed_at="2026-01-01T10:00:22Z")
     probe_step = next(step for step in steps if step["name"] ==
                       "Verify exclusive developer job ownership across processes (offline)")
     probe_step.update(started_at="2026-01-01T10:01:00Z", completed_at="2026-01-01T10:01:05Z")
@@ -422,6 +502,7 @@ def self_test():
     log = "\n".join(("2026-01-01T10:00:00.1Z [command]/usr/bin/git checkout --progress --force refs/remotes/pull/7/merge",
                      "2026-01-01T10:00:00.2Z [command]/usr/bin/git log -1 --format=%H",
                      "2026-01-01T10:00:00.3Z " + merge,
+                     "2026-01-01T10:00:21.0Z HAMI_ENVIRONMENT_IDENTITY=" + environment,
                      "2026-01-01T10:01:00.1Z PROBE_START: full",
                      "2026-01-01T10:01:04.9Z PROBE_PASS: full; elapsedMs=4800"))
     infrastructure = {"truncated": False, "tree": [
@@ -492,6 +573,27 @@ def self_test():
     result = observe(10, 7, unavailable)
     require(result["rejectionStage"] == "run-api" and result["rejectionKind"] == "transport"
             and result["selectionAuthorized"] is False and "fixture-secret" not in json.dumps(result))
+    rejected(lambda data: data.update({l: log.replace("HAMI_ENVIRONMENT_IDENTITY=", "missing=")}),
+             "environment-identity", "invalid-evidence")
+    rejected(lambda data: data.update({l: log + "\n2026-01-01T10:00:21.1Z HAMI_ENVIRONMENT_IDENTITY=" + environment}),
+             "environment-identity", "invalid-evidence")
+    rejected(lambda data: data.update({l: log.replace("10:00:21.0Z", "10:00:30.0Z")}),
+             "environment-identity", "invalid-evidence")
+    assets = {"targets": {"net11.0": {"Example/1.0": {"type": "package"}}},
+              "libraries": {"Example/1.0": {"type": "package", "path": "example/1.0",
+                            "sha512": "A" * 86 + "=="}},
+              "projectFileDependencyGroups": {"net11.0": ["Example >= 1.0"]},
+              "packageFolders": {"/machine/one": {}}}
+    graph = dependency_identity(assets)
+    baseline = fingerprint({"sdk": "11.0.100", "image": "one"}, graph)
+    require(environment_hash(baseline))
+    require(dependency_identity(dict(assets, packageFolders={"/machine/two": {}})) == graph)
+    changed = copy.deepcopy(assets)
+    changed["libraries"]["Example/1.0"]["sha512"] = "B" * 86 + "=="
+    require(fingerprint({"sdk": "11.0.100", "image": "one"}, dependency_identity(changed)) != baseline)
+    require(fingerprint({"sdk": "11.0.101", "image": "one"}, graph) != baseline)
+    require(fingerprint({"sdk": "11.0.100", "image": "two"}, graph) != baseline)
+    print("PASS: normalized dependency, SDK and runner identity; missing or duplicate evidence rejected.")
     print("PASS: fixed rejection stages and redacted transport diagnostics.")
     print("PASS: CI run, complete Linux steps, checkout merge identity and fail-closed evidence.")
 
@@ -574,9 +676,10 @@ def self_test():
     plan = {"mode": "shadow", "profile": "groups", "selectionAuthorized": False,
             "base": base, "currentMerge": selected_merge, "currentTree": selected_tree,
             "referenceRunId": 10, "effectiveReferenceRunId": 10, "currentRunId": 11,
-            "groups": ["budget-rules"]}
+            "environmentIdentity": environment, "groups": ["budget-rules"]}
     selected_log = "\n".join((log.splitlines()[0], log.splitlines()[1],
                     "2026-01-01T10:00:00.3Z " + selected_merge,
+                    "2026-01-01T10:00:21.0Z HAMI_ENVIRONMENT_IDENTITY=" + environment,
                     "2026-01-01T10:00:10.1Z HAMI_SHADOW_PLAN=" + json.dumps(plan),
                     "2026-01-01T10:00:10.2Z Draft test profile: groups (budget-rules)",
                     "2026-01-01T10:01:00.1Z PROBE_START: budget-rules",
@@ -620,12 +723,22 @@ def self_test():
         broken[f"{prefix}/actions/jobs/31/logs"] = selected_log.replace(marker, "missing " + marker)
         require(observe(11, 7, lambda endpoint, raw=False: broken[endpoint], allow_selective=True)
                 ["observation"] == "unqualified")
+    different_environment = "b" * 64
+    changed = dict(extended)
+    changed[f"{prefix}/actions/jobs/31/logs"] = selected_log.replace(environment, different_environment)
+    require(observe_history(10, 12, 7, lambda endpoint, raw=False: changed[endpoint], verify)
+            ["rejectionStage"] == "intervening-environment-identity")
     print("PASS: selective coverage requires separate evidence and independent replay.")
 
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--self-test"]:
         self_test()
+    elif sys.argv[1:] == ["--environment-identity"]:
+        try:
+            print(execution_environment())
+        except (KeyError, TypeError, AttributeError, OSError, ValueError, subprocess.SubprocessError):
+            sys.exit(1)
     elif len(sys.argv) == 4 and sys.argv[1] == "--observe-run" and all(
             re.fullmatch(r"[1-9][0-9]{0,17}", value) for value in sys.argv[2:]):
         print(json.dumps(observe(int(sys.argv[2]), int(sys.argv[3]), github_read), sort_keys=True))

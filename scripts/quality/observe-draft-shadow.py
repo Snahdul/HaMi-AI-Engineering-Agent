@@ -166,6 +166,7 @@ def ci_groups(plan, enabled, inventory, base, merge, run_id):
                 and plan["profile"] == "groups"
                 and plan["reason"] == "reviewed-path-union"
                 and plan["selectionAuthorized"] is False
+                and re.fullmatch(r"[a-f0-9]{64}", plan["environmentIdentity"]) is not None
                 and all(re.fullmatch(r"[0-9a-f]{40}", value) and value != "0" * 40
                         for value in (base, merge, plan["referenceMerge"],
                                       plan["referenceTree"], plan["currentTree"],
@@ -204,7 +205,7 @@ def emit_ci_groups():
         groups = ci_groups(plan, SELECTIVE_DRAFT_ENABLED, selector["PROBE_GROUPS"],
                            os.environ["BASE_SHA"], os.environ["GITHUB_SHA"], int(os.environ["GITHUB_RUN_ID"]))
         if groups:
-            print(",".join(groups))
+            print(plan["environmentIdentity"] + ":" + ",".join(groups))
     except (KeyError, TypeError, AttributeError, OSError, ValueError, SyntaxError):
         return
 
@@ -251,6 +252,7 @@ def self_test():
             "referenceMerge": reference, "referenceTree": tree, "currentTree": tree,
             "referenceRunId": 10, "effectiveReferenceRunId": 10, "currentRunId": 12,
             "fullReferenceMerge": reference, "fullReferenceTree": tree, "groups": ["budget-rules"],
+            "environmentIdentity": "a" * 64,
             "omittedGroups": ["profile-contract", "ownership"],
             "platformCandidates": {"linux": ["budget-rules"], "windows": []},
             "changedPaths": ["reviewed.cs"]}
@@ -262,6 +264,7 @@ def self_test():
                    {"currentMerge": reference}, {"base": reference}, {"currentRunId": 11},
                    {"referenceRunId": 12}, {"referenceRunId": True},
                    {"effectiveReferenceRunId": 12}, {"effectiveReferenceRunId": True},
+                   {"environmentIdentity": None}, {"environmentIdentity": "invalid"},
                    {"groups": []}, {"groups": list(groups)}, {"groups": ["unknown"]},
                    {"groups": ["budget-rules", "budget-rules"]}, {"omittedGroups": []},
                    {"platformCandidates": {"linux": ["ownership"]}}, {"changedPaths": []}):

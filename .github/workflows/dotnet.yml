@@ -53,6 +53,7 @@ jobs:
           set -euo pipefail
           echo "profile=full" >> "$GITHUB_OUTPUT"
           echo "groups=" >> "$GITHUB_OUTPUT"
+          echo "environment=" >> "$GITHUB_OUTPUT"
           if [[ ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ || ! "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]; then
             echo 'HAMI_SHADOW_FALLBACK=missing-identity'
             exit 0
@@ -79,18 +80,20 @@ jobs:
               exit 0
             fi
           done
-          if ! groups=$(timeout 90s python3 -I "$shadow_dir/observe-draft-shadow.py" --ci-groups); then
+          if ! selection=$(timeout 90s python3 -I "$shadow_dir/observe-draft-shadow.py" --ci-groups); then
             echo 'HAMI_SHADOW_FALLBACK=observer-process-unavailable'
             exit 0
           fi
-          if [[ -z "$groups" ]]; then
+          if [[ -z "$selection" ]]; then
             echo 'Draft test profile: full'
             exit 0
           fi
-          if [[ ! "$groups" =~ ^[a-z][a-z0-9-]*(,[a-z][a-z0-9-]*)*$ ]]; then
+          if [[ ! "$selection" =~ ^[a-f0-9]{64}:[a-z][a-z0-9-]*(,[a-z][a-z0-9-]*)*$ ]]; then
             echo 'HAMI_SHADOW_FALLBACK=invalid-group-output'
             exit 0
           fi
+          groups="${selection#*:}"
+          echo "environment=${selection%%:*}" >> "$GITHUB_OUTPUT"
           echo "groups=$groups" >> "$GITHUB_OUTPUT"
           echo "profile=groups" >> "$GITHUB_OUTPUT"
           echo "Draft test profile: groups ($groups)"
@@ -116,10 +119,23 @@ jobs:
         run: ./scripts/quality/Invoke-HaMiPreflight.ps1 -Phase Restore -Candidate $env:GITHUB_SHA -Base ([string]$env:BASE_SHA)
 
       - name: Record resolved dependency graph (no restore)
+        id: dependency-identity
         shell: pwsh
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || inputs.base_sha }}
-        run: ./scripts/quality/Invoke-HaMiPreflight.ps1 -Phase Dependencies -Candidate $env:GITHUB_SHA -Base ([string]$env:BASE_SHA)
+        run: |
+          ./scripts/quality/Invoke-HaMiPreflight.ps1 -Phase Dependencies -Candidate $env:GITHUB_SHA -Base ([string]$env:BASE_SHA)
+          $PSNativeCommandUseErrorActionPreference = $false
+          $identity = & python3 -I scripts/quality/draft-ci-reference.py --environment-identity
+          if ($LASTEXITCODE -eq 0 -and $identity -cmatch '^[a-f0-9]{64}$') {
+              Write-Host "HAMI_ENVIRONMENT_IDENTITY=$identity"
+              "identity=$identity" >> $env:GITHUB_OUTPUT
+          } else {
+              Write-Host 'HAMI_ENVIRONMENT_FALLBACK=unavailable'
+              'identity=' >> $env:GITHUB_OUTPUT
+          }
+          # The evidence helper is optional for Full, not for selective reuse.
+          $global:LASTEXITCODE = 0
 
       - name: Build
         shell: pwsh
@@ -161,9 +177,12 @@ jobs:
           DRAFT_PROBE_ELIGIBLE: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft == true && github.event.action == 'synchronize' && !contains(github.event.pull_request.labels.*.name, 'ci:full') }}
           DRAFT_PROBE_PROFILE: ${{ steps.test-scope.outputs.profile }}
           DRAFT_PROBE_GROUPS: ${{ steps.test-scope.outputs.groups }}
+          REFERENCE_ENVIRONMENT: ${{ steps.test-scope.outputs.environment }}
+          CURRENT_ENVIRONMENT: ${{ steps.dependency-identity.outputs.identity }}
         run: |
           set -euo pipefail
-          if [[ "$DRAFT_PROBE_ELIGIBLE" == true && "$DRAFT_PROBE_PROFILE" == groups ]]; then
+          if [[ "$DRAFT_PROBE_ELIGIBLE" == true && "$DRAFT_PROBE_PROFILE" == groups &&
+                "$CURRENT_ENVIRONMENT" =~ ^[a-f0-9]{64}$ && "$REFERENCE_ENVIRONMENT" == "$CURRENT_ENVIRONMENT" ]]; then
             if [[ ! "$DRAFT_PROBE_GROUPS" =~ ^[a-z][a-z0-9-]*(,[a-z][a-z0-9-]*)*$ ]]; then
               echo 'Invalid selected probe groups.'
               exit 1
@@ -171,6 +190,9 @@ jobs:
             IFS=',' read -r -a groups <<< "$DRAFT_PROBE_GROUPS"
             python3 -I scripts/quality/select-draft-tests.py --run-probe-groups "${groups[@]}"
           else
+            if [[ "$DRAFT_PROBE_PROFILE" == groups ]]; then
+              echo 'HAMI_SHADOW_FALLBACK=environment-identity-mismatch'
+            fi
             dotnet run --project tests/HaMi.Agentic.JobState.Probe/HaMi.Agentic.JobState.Probe.csproj --configuration Release --no-build
           fi
 

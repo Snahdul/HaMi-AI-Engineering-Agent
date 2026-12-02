@@ -533,7 +533,8 @@ def compose_shadow_plan(event_name, event, current_merge, reference_id,
         plan = cumulative_shadow_plan(event_name, event, current_merge, reference, read_git,
                                       effective=effective)
         plan.update(selectionAuthorized=False, referenceRunId=reference_id,
-                    effectiveReferenceRunId=effective_id, currentRunId=current_id)
+                    effectiveReferenceRunId=effective_id, currentRunId=current_id,
+                    environmentIdentity=proof.get("environmentIdentity"))
         return plan
     except (KeyError, TypeError, AttributeError, OSError, ValueError, subprocess.SubprocessError):
         return shadow_full("shadow-composition-unavailable")
