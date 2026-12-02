@@ -1467,9 +1467,18 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
             _ = RequireOrderGuestFailure(failure);
         }
 
+        internal OrderGuestFailure ReadOrderGuestFailure(OrderOperationReservation reservation) =>
+            ReadOrderGuestFailureReceipt(reservation).Failure;
+
         internal byte[] RequireOrderGuestFailure(OrderGuestFailure failure)
         {
-            var reservation = failure.Reservation;
+            var receipt = ReadOrderGuestFailureReceipt(failure.Reservation);
+            OrderCheck.Require(receipt.Failure == failure, "ORDER_GUEST_FAILURE_RECEIPT");
+            return receipt.Report;
+        }
+
+        private OrderGuestFailureReceipt ReadOrderGuestFailureReceipt(OrderOperationReservation reservation)
+        {
             int sequence = BoundGuestSequence(reservation);
             var claim = CurrentOrder ?? throw new InvalidOperationException("Order claim missing.");
             _ = RequireOrderSnapshotManifest(reservation);
@@ -1481,10 +1490,9 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
             var receipt = OrderStorageJson.Decode<OrderGuestFailureReceipt>(
                 DevelopmentJobEvidence.ReadBoundedFile(path, OrderGuestFailureReceipt.MaxBytes),
                 OrderGuestFailureReceipt.MaxBytes);
-            OrderCheck.Require(receipt.Failure == failure && receipt.Report is not null, "ORDER_GUEST_FAILURE_RECEIPT");
             byte[] report = receipt.Report ?? throw new InvalidOperationException("ORDER_GUEST_FAILURE_RECEIPT");
-            failure.Validate(claim.ArchiveHash, reservation, report);
-            return report;
+            receipt.Failure.Validate(claim.ArchiveHash, reservation, report);
+            return receipt;
         }
 
         internal FileStream AcquireOrderSandboxBackend()

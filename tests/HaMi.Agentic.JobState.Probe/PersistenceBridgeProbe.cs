@@ -4830,8 +4830,11 @@ internal static partial class PersistenceBridgeProbe
             OrderGitBaseline? importBaseline = null, bool liveImport = false, bool inspectHistoricalCorrection = false,
             bool formatterDiagnostics = false, DevelopmentOrderApproval? selectionApproval = null,
             OrderAgentCatalog? selectionCatalog = null, bool statusExecution = false,
-            Func<DevelopmentJobStateStore.Lease, DevelopmentOrderOperationLedger, OrderGuestOutcome>? liveStatusObserver = null)
+            Func<DevelopmentJobStateStore.Lease, DevelopmentOrderOperationLedger, OrderGuestOutcome>? liveStatusObserver = null,
+            OrderStatusContinuationGrant? continuationGrant = null)
         {
+            OrderCheck.Require(continuationGrant is null || statusExecution && policy.StatusProfile, "ORDER_STATUS_CONTINUATION_MODE");
+            statusContinuationGrant = continuationGrant;
             OrderCheck.Require(liveStatusObserver is null || statusExecution && policy.StatusProfile, "ORDER_STATUS_OBSERVER_MODE");
             if (liveStatusObserver is not null)
                 statusObserver = liveStatusObserver;

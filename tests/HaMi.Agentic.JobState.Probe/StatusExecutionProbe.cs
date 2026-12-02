@@ -8,6 +8,7 @@ internal static partial class PersistenceBridgeProbe
     private sealed record AdmitStatus(OrderOperationReservation Reservation, string? Source = null);
     private sealed record RecordStatus(string Event);
     private sealed record AcceptStatus(string Step);
+    private sealed record ContinueStatus(OrderStatusContinuation Continuation);
 
     private static DevelopmentOrderOperationLedger StatusView(DevelopmentOrderOperationLedger? ledger) =>
         ledger ?? throw new InvalidOperationException("ORDER_STATUS_HISTORY");
@@ -49,6 +50,7 @@ internal static partial class PersistenceBridgeProbe
     private sealed partial class BridgeActor
     {
         private Func<DevelopmentJobStateStore.Lease, DevelopmentOrderOperationLedger, OrderGuestOutcome> statusObserver = ObserveStatusFixture;
+        private readonly OrderStatusContinuationGrant? statusContinuationGrant;
 
         private OrderStatusVerificationContext StatusContextFor(DevelopmentJobStateStore.Lease owner,
             DevelopmentOrderApproval approval, OrderAgentCatalog catalog, BridgeState view, string step, bool historicalGuest = false)
@@ -139,6 +141,18 @@ internal static partial class PersistenceBridgeProbe
             OrderAgentCatalog catalog, BridgeState previous, string evt)
         {
             var ledger = previous.Ledger;
+            if (OrderStatusContinuation.IsEvent(evt))
+            {
+                var continuation = OrderStatusContinuation.Decode(evt);
+                OrderCheck.Require(previous.Stage == 5 && continuation.Grant == statusContinuationGrant,
+                    "ORDER_STATUS_CONTINUATION_EVENT_AUTHORITY");
+                var original = StatusContextFor(owner, approval, catalog, previous, "S01", historicalGuest: true);
+                byte[] manifest = DevelopmentOrderSnapshot.CaptureBytes(OrderStatusVerifier.Prepare(owner, original, "S01"), OrderStatusVerifier.Project);
+                OrderCheck.Require(owner.RequireOrderSnapshotManifest(continuation.Failure.Reservation).AsSpan().SequenceEqual(manifest),
+                    "ORDER_STATUS_CONTINUATION_SNAPSHOT");
+                _ = owner.RequireOrderGuestFailure(continuation.Failure);
+                return previous with { Stage = 1, Ledger = ledger.ResumeStatusProjection(claim, approval, continuation) };
+            }
             if (evt.StartsWith("reserve-v4:", StringComparison.Ordinal) || evt.StartsWith("budget-stop-v1:", StringComparison.Ordinal))
             {
                 var request = evt.StartsWith("reserve-v4:", StringComparison.Ordinal)
@@ -211,6 +225,12 @@ internal static partial class PersistenceBridgeProbe
                     reply.Tell(state);
                 });
             }
+            Command<ContinueStatus>(command => handle(() =>
+            {
+                OrderCheck.Require(command.Continuation.Grant == statusContinuationGrant,
+                    "ORDER_STATUS_CONTINUATION_EVENT_AUTHORITY");
+                Append(command.Continuation.Encode());
+            }));
             Command<AdmitStatus>(command => handle(() =>
             {
                 var request = command.Reservation;
@@ -247,7 +267,7 @@ internal static partial class PersistenceBridgeProbe
         }
     }
 
-    internal static async Task SelfTestStatusExecutionAsync(string repo)
+    internal static async Task SelfTestStatusExecutionAsync(string repo, bool correction = false)
     {
         string plan = File.ReadAllText(Path.Combine(repo, "samples/DevelopmentOrder/execution-status-order.fixture.json"))
             .Replace("\r\n", "\n", StringComparison.Ordinal);
@@ -271,6 +291,9 @@ internal static partial class PersistenceBridgeProbe
         using var selector = new DevelopmentAiGenerator.ScriptedChatClient("""{"agentId":"status-projection-boundary","rationale":"Matches the reviewed boundary objective."}""");
         using var generator1 = new DevelopmentAiGenerator.ScriptedChatClient(JsonSerializer.Serialize(new { source = projection }));
         using var generator2 = new DevelopmentAiGenerator.ScriptedChatClient(JsonSerializer.Serialize(new { source = formatter }));
+        const string repairedProjection = "// controlled corrected projection candidate, never compiled\n";
+        using var repairGenerator = new DevelopmentAiGenerator.ScriptedChatClient(JsonSerializer.Serialize(new { source = repairedProjection }));
+        OrderStatusContinuationGrant? grant = null;
         int runs = 0;
         try
         {
@@ -332,11 +355,13 @@ internal static partial class PersistenceBridgeProbe
                 return completed;
             }
 
-            async Task<BridgeState> Verify(OrderJournalHost host, IActorRef actor, DevelopmentJobStateStore.Lease owner, BridgeState view, string step)
+            async Task<BridgeState> Verify(OrderJournalHost host, IActorRef actor, DevelopmentJobStateStore.Lease owner, BridgeState view, string step,
+                bool fail = false)
             {
                 var activeClaim = owner.CurrentOrder ?? throw new InvalidOperationException("Claim missing.");
                 var context = StatusContext(owner, approval, catalog, view, view.Ledger, step);
-                string source = Path.Combine(root, "status-source-" + step);
+                string suffix = step == "S01" && view.Ledger.StatusContinuation is not null ? "S01-correction" : step;
+                string source = Path.Combine(root, "status-source-" + suffix);
                 Directory.CreateDirectory(source);
                 foreach (var file in OrderStatusVerifier.Prepare(owner, context, step))
                     File.WriteAllBytes(Path.Combine(source, file.Key), file.Value);
@@ -344,7 +369,7 @@ internal static partial class PersistenceBridgeProbe
                 var admission = DevelopmentOrderAdmission.Decide(activeClaim, view.Ledger, request, OrderStatusVerifier.RequiredAfter(step, "guest"));
                 var pending = await AskImportAsync(host, actor, new AdmitStatus(request, source));
                 DevelopmentOrderAdmission.RequireAcknowledged(activeClaim, admission, pending.Ledger);
-                string results = Path.Combine(root, "status-results-" + step);
+                string results = Path.Combine(root, "status-results-" + suffix);
                 Directory.CreateDirectory(results);
                 string id = DevelopmentOrderGuestReconciliation.RunId(request);
                 string name = "hami-code-" + id[..12];
@@ -385,7 +410,8 @@ internal static partial class PersistenceBridgeProbe
                             else if (args.Contains("run", StringComparer.Ordinal))
                             {
                                 runs++;
-                                response = new(0, OrderStatusVerifier.ExpectedStdout(step) + "\n", "");
+                                response = fail ? new(134, "", "STATUS_INVALID_INPUT_ACCEPTED")
+                                    : new(0, OrderStatusVerifier.ExpectedStdout(step) + "\n", "");
                             }
                             break;
                     }
@@ -393,8 +419,15 @@ internal static partial class PersistenceBridgeProbe
                 }
                 var result = await DevelopmentSandboxRunner.RunReservedCoreAsync(repo, source, results, owner, pending.Ledger,
                     request, Transport, (_, _, _, _) => { }, status: context);
-                var outcome = result is GuestRunSucceeded success ? success.Outcome : throw new InvalidOperationException("ORDER_STATUS_FIXTURE_GUEST");
                 OrderCheck.Require(created && removed, "ORDER_STATUS_FIXTURE_TRANSPORT");
+                if (fail)
+                {
+                    OrderCheck.Require(result is GuestRunFailed, "ORDER_STATUS_FIXTURE_GUEST_FAILURE");
+                    var failure = owner.ReadOrderGuestFailure(request);
+                    OrderCheck.Require(failure.Kind == GuestFailureKind.ExecutionNonzero, "ORDER_STATUS_FIXTURE_GUEST_FAILURE");
+                    return pending;
+                }
+                var outcome = result is GuestRunSucceeded success ? success.Outcome : throw new InvalidOperationException("ORDER_STATUS_FIXTURE_GUEST");
                 var completed = await AskImportAsync(host, actor, new RecordStatus(DevelopmentOrderOperationLedger.EncodeGuestOutcome(outcome)));
                 OrderCheck.Require(completed.Ledger == pending.Ledger.CompleteGuest(outcome), "ORDER_STATUS_GUEST_ACK");
                 return await AskImportAsync(host, actor, new AcceptStatus(step));
@@ -413,8 +446,21 @@ internal static partial class PersistenceBridgeProbe
                     var view = await AskImportAsync(host, actor, new Advance(DevelopmentOrderOperationLedger.EncodeStart(new(1, claim.ArchiveHash, DateTime.UtcNow.Ticks))));
                     view = await Choose(host, actor, owner, view, "S01");
                     view = await Generate(host, actor, owner, view, "S01", generator1, projection);
-                    firstAccepted = await Verify(host, actor, owner, view, "S01");
-                    OrderCheck.Require(firstAccepted.Ledger.AcceptedS01 is not null && firstAccepted.Ledger.Sequence == 3, "ORDER_STATUS_S01_ACCEPTED");
+                    firstAccepted = await Verify(host, actor, owner, view, "S01", fail: correction);
+                    OrderCheck.Require(firstAccepted.Ledger.Sequence == 3 && (correction
+                        ? firstAccepted.Ledger.Pending is { Kind: "guest" } && firstAccepted.Ledger.AcceptedS01 is null
+                        : firstAccepted.Ledger.AcceptedS01 is not null), "ORDER_STATUS_S01_BOUNDARY");
+                    if (correction)
+                    {
+                        var failure = owner.ReadOrderGuestFailure(firstAccepted.Ledger.Pending!);
+                        var agent = firstAccepted.Ledger.S01Selection!.Decision.Assignment.Agent;
+                        var commentTime = DateTimeOffset.UtcNow;
+                        grant = new(new string('1', 40), new string('2', 40), claim.JobId,
+                            firstAccepted.Ledger.LatestCandidate!.ArtifactHash, failure.ReportHash,
+                            DevelopmentAiGenerator.StatusProjectionCorrectionConfigurationHash(agent.Id, agent.Model), 46,
+                            new(2, OrderStatusAuthority.OwnerId, OrderStatusAuthority.OwnerLogin, "", commentTime, commentTime));
+                        grant = grant with { Comment = grant.Comment with { Body = grant.Marker(claim.Binding) } };
+                    }
                     host.Guard.RequireObserved();
                 }
                 finally { await host.StopAsync(); }
@@ -432,15 +478,39 @@ internal static partial class PersistenceBridgeProbe
                         "ORDER_STATUS_REENTRY_APPROVAL_FIXTURE");
                     RejectImport(() => DevelopmentOrderApproval.RestoreStatus(currentApproval,
                         owner.RequireArchivedOrder() with { ObservedAt = currentApproval.ObservedAt.AddMinutes(1) }));
-                    var actor = SelectionFixtureActor(host, owner, root, historical, catalog, statusExecution: true);
+                    var actor = SelectionFixtureActor(host, owner, root, historical, catalog, statusExecution: true, continuationGrant: grant);
                     var view = await AskImportAsync(host, actor, new ReadState());
                     OrderCheck.Require(view == firstAccepted && selector.Calls == 1 && generator1.Calls == 1 && runs == 1, "ORDER_STATUS_S01_REPLAY");
+                    if (correction)
+                    {
+                        var approved = grant ?? throw new InvalidOperationException("ORDER_STATUS_FIXTURE_CONTINUATION");
+                        var continuation = OrderStatusContinuation.Create(owner, view.Ledger, approved, DateTime.UtcNow.Ticks);
+                        var original = view.Ledger;
+                        RejectImport(() => original.ResumeStatusProjection(claim, historical,
+                            continuation with { Grant = approved with { ReportHash = new string('0', 64) } }));
+                        view = await AskImportAsync(host, actor, new ContinueStatus(continuation));
+                        OrderCheck.Require(view.Ledger == original.ResumeStatusProjection(claim, historical, continuation)
+                            && view.Ledger.Pending is null && view.Ledger.StartedUtcTicks == original.StartedUtcTicks
+                            && view.Ledger.ReservedSeconds == 600 && view.Ledger.Sequence == 3
+                            && view.Ledger.S01Selection == original.S01Selection && view.Ledger.BudgetRevision == 1,
+                            "ORDER_STATUS_FIXTURE_CONTINUATION");
+                        await RejectImportAsync(async () => await AskImportAsync(host, actor, new ContinueStatus(continuation)));
+                        view = await Generate(host, actor, owner, view, "S01", repairGenerator, repairedProjection);
+                        view = await Verify(host, actor, owner, view, "S01");
+                        OrderCheck.Require(view.Ledger.AcceptedS01 is not null && view.Ledger.Sequence == 5
+                            && selector.Calls == 1 && repairGenerator.Calls == 1
+                            && owner.RequireOrderCandidate(continuation.Candidate).AsSpan().SequenceEqual(Encoding.UTF8.GetBytes(projection)),
+                            "ORDER_STATUS_FIXTURE_CORRECTION");
+                    }
                     view = await Choose(host, actor, owner, view, "S02");
                     view = await Generate(host, actor, owner, view, "S02", generator2, formatter);
                     view = await Verify(host, actor, owner, view, "S02");
                     terminal = await Verify(host, actor, owner, view, "FINAL");
-                    OrderCheck.Require(terminal.Ledger is { Sequence: 6, Models: 3, Guests: 3, ReservedSeconds: 1530, AcceptedOrder: not null }
-                        && selector.Calls == 1 && generator1.Calls == 1 && generator2.Calls == 1 && runs == 3, "ORDER_STATUS_TERMINAL");
+                    OrderCheck.Require((correction
+                        ? terminal.Ledger is { Sequence: 8, Models: 4, Guests: 4, ReservedSeconds: 2040, AcceptedOrder: not null, BudgetRevision: 1 }
+                        : terminal.Ledger is { Sequence: 6, Models: 3, Guests: 3, ReservedSeconds: 1530, AcceptedOrder: not null })
+                        && selector.Calls == 1 && generator1.Calls == 1 && generator2.Calls == 1
+                        && repairGenerator.Calls == (correction ? 1 : 0) && runs == (correction ? 4 : 3), "ORDER_STATUS_TERMINAL");
                     host.Guard.RequireObserved();
                 }
                 finally { await host.StopAsync(); }
@@ -450,13 +520,19 @@ internal static partial class PersistenceBridgeProbe
                 using var host = await OrderJournalHost.OpenAsync(owner, first: false);
                 try
                 {
-                    var actor = SelectionFixtureActor(host, owner, root, approval, catalog, statusExecution: true);
+                    var actor = SelectionFixtureActor(host, owner, root, approval, catalog, statusExecution: true, continuationGrant: grant);
                     var view = await AskImportAsync(host, actor, new ReadState());
                     OrderCheck.Require(view == terminal && DevelopmentOrderWorkflow.Select(claim, view.Ledger) == OrderWorkflowAction.InspectCompletedOrder
-                        && selector.Calls == 1 && generator1.Calls == 1 && generator2.Calls == 1 && runs == 3, "ORDER_STATUS_TERMINAL_REPLAY");
+                        && selector.Calls == 1 && generator1.Calls == 1 && generator2.Calls == 1
+                        && repairGenerator.Calls == (correction ? 1 : 0) && runs == (correction ? 4 : 3), "ORDER_STATUS_TERMINAL_REPLAY");
                     host.Guard.RequireObserved();
                 }
                 finally { await host.StopAsync(); }
+            }
+            if (correction)
+            {
+                Console.WriteLine("PASS: original failed S01 replay, approved continuation, original selection and source retained, correction, S02 and FINAL, terminal replay; four models/four guests/2040 seconds; no live dispatch.");
+                return;
             }
             // A second disposable fixture stops after the actual model
             // reservation ACK, before any dispatch file or provider call.

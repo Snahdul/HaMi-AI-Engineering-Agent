@@ -60,6 +60,10 @@ internal static class OrderStatusVerifier
         _ => throw new InvalidOperationException("ORDER_STATUS_REQUIRED_WORK")
     };
 
+    private static bool ReviewedLimits(DevelopmentOrderOperationLedger ledger) =>
+        ledger.StatusContinuation is null ? ledger.CurrentLimits == OrderStatusAuthority.Limits
+            : ledger.CurrentLimits == OrderStatusContinuationGrant.Limits && ledger.BudgetRevision == 1;
+
     // Generation uses only the accepted predecessor, with the exact selection
     // continuation. No unreviewed baseline contents or caller supplied source.
     internal static OrderAssignment RequireGenerationOrigin(DevelopmentJobStateStore.Lease owner,
@@ -67,7 +71,7 @@ internal static class OrderStatusVerifier
     {
         var claim = RequireProfile(owner, context);
         var before = context.Before;
-        OrderCheck.Require(before.Pending is null && before.AcceptedOrder is null && before.CurrentLimits == OrderStatusAuthority.Limits
+        OrderCheck.Require(before.Pending is null && before.AcceptedOrder is null && ReviewedLimits(before)
             && before.AgentSelectionEnabled && before.ImportedS01 is null && context.Formatter is null,
             "ORDER_STATUS_GENERATION_ORIGIN");
         bool first = step == "S01";
@@ -96,8 +100,11 @@ internal static class OrderStatusVerifier
         OrderCheck.Require(first ? selected.Reservation is { ReservedSeconds: 90 } : selected.Reservation is null,
             "ORDER_STATUS_GENERATION_SELECTION");
         var pending = selected.Reservation is { } reserved
-            ? origin.Reserve(claim.JobId, context.Approval.EffectiveLimits, reserved) : origin;
-        OrderCheck.Require(before == pending.RecordSelection(claim, context.Approval, context.Catalog, selected),
+            ? origin.Reserve(claim.JobId, origin.CurrentLimits!, reserved) : origin;
+        var assigned = pending.RecordSelection(claim, context.Approval, context.Catalog, selected);
+        if (first && before.StatusContinuation is { } continuation)
+            assigned = continuation.Rebuild(owner, context, assigned);
+        OrderCheck.Require(before == assigned,
             "ORDER_STATUS_GENERATION_HISTORY");
         return selected.Decision.Assignment;
     }
@@ -150,7 +157,7 @@ internal static class OrderStatusVerifier
         var claim = RequireProfile(owner, context);
         var before = context.Before;
         OrderCheck.Require(before.Pending is null && before.AcceptedOrder is null && before.AgentSelectionEnabled
-            && before.CurrentLimits == OrderStatusAuthority.Limits && before.ImportedS01 is null,
+            && ReviewedLimits(before) && before.ImportedS01 is null,
             "ORDER_STATUS_VERIFIER_STATE");
         var action = DevelopmentOrderWorkflow.Select(claim, before);
         OrderS01Accepted? predecessor = null;
@@ -192,9 +199,11 @@ internal static class OrderStatusVerifier
         var selection = (step == "S01" ? before.S01Selection : before.S02Selection)
             ?? throw new InvalidOperationException("ORDER_SELECTION_REQUIRED");
         owner.RequireOrderSelectionRecord(context.Approval, context.Catalog, selection);
-        var limits = context.Approval.EffectiveLimits;
         var selected = (selection.Reservation is { } reserved
-            ? origin.Reserve(claim.JobId, limits, reserved) : origin).RecordSelection(claim, context.Approval, context.Catalog, selection);
+            ? origin.Reserve(claim.JobId, origin.CurrentLimits!, reserved) : origin).RecordSelection(claim, context.Approval, context.Catalog, selection);
+        if (step == "S01" && before.StatusContinuation is { } continuation)
+            selected = continuation.Rebuild(owner, context, selected);
+        var limits = before.CurrentLimits!;
         OrderCheck.Require(model.Status == OrderModelRecoveryStatus.Generated && model.Reservation.Step == step
             && model.Reservation.ReservedSeconds == 90 && model.Reservation.Assignment == OrderOperationAgentBinding.FromAssignment(selection.Decision.Assignment)
             && (step == "S01" ? selection.Reservation is { ReservedSeconds: 90 } : selection.Reservation is null)
@@ -254,7 +263,7 @@ internal static class OrderStatusVerifier
         byte[] expected = ExpectedManifest(owner, context, step);
         OrderCheck.Require(reservation == context.Before.Propose(claim.JobId, step, "guest", 420,
             reservation.ObservedUtcTicks, null, DevelopmentJobState.Hash(expected))
-            && completed == context.Before.Reserve(claim.JobId, context.Approval.EffectiveLimits, reservation).CompleteGuest(outcome),
+            && completed == context.Before.Reserve(claim.JobId, context.Before.CurrentLimits!, reservation).CompleteGuest(outcome),
             "ORDER_STATUS_GUEST_HISTORY");
         OrderCheck.Require(owner.RequireOrderSnapshotManifest(reservation).AsSpan().SequenceEqual(expected),
             "ORDER_STATUS_VERIFIER_MANIFEST");

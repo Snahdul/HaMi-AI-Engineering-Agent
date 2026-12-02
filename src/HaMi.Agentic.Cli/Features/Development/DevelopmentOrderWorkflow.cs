@@ -59,6 +59,14 @@ internal static class DevelopmentOrderWorkflow
         if (ledger.BudgetStop is not null || ledger.SoftStop is not null)
             return OrderWorkflowAction.AwaitBudgetExtension;
 
+        if (ledger.StatusContinuation is { } continuation && ledger.Sequence == 3)
+        {
+            OrderCheck.Require(ledger.LastOutcome == "failed" && ledger.AcceptedS01 is null
+                && ledger.LatestCandidate == continuation.Candidate && ledger.CurrentLimits == OrderStatusContinuationGrant.Limits,
+                "ORDER_STATUS_CONTINUATION_WORKFLOW");
+            return OrderWorkflowAction.GenerateCalculator;
+        }
+
         if (ledger.Sequence == 0)
         {
             OrderCheck.Require(calculator is null && pair is null && terminal is null

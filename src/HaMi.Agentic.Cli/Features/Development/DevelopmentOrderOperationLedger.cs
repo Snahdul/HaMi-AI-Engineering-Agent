@@ -85,7 +85,8 @@ internal sealed record DevelopmentOrderOperationLedger(
     OrderAccepted? AcceptedOrder = null, OrderImportedS01? ImportedS01 = null,
     OrderImportedPairAccepted? AcceptedImportedPair = null, OrderKnownFormatterFailure? KnownFormatterFailure = null,
     OrderFormatterAttempt? FirstFormatterAttempt = null, OrderKnownFormatterFailure? CorrectionFailure = null,
-    bool AgentSelectionEnabled = false, OrderSelectionRecord? S01Selection = null, OrderSelectionRecord? S02Selection = null)
+    bool AgentSelectionEnabled = false, OrderSelectionRecord? S01Selection = null, OrderSelectionRecord? S02Selection = null,
+    OrderStatusContinuation? StatusContinuation = null)
 {
     internal int Models => S01Models + S02Models;
     internal int Guests => S01Guests + S02Guests + FinalGuests;
@@ -145,7 +146,11 @@ internal sealed record DevelopmentOrderOperationLedger(
     {
         RequireObservation(now);
         OrderCheck.Require(limits == CurrentLimits, "ORDER_BUDGET_REVISION");
-        long end = checked(StartedUtcTicks + (long)limits.Seconds * TimeSpan.TicksPerSecond);
+        // The approved continuation opens a fresh bounded window for the
+        // remaining reservation budget. Never reset the historical start or charge.
+        long end = StatusContinuation is { } continuation
+            ? checked(continuation.ObservedUtcTicks + (long)(limits.Seconds - OrderStatusContinuation.PreviousCharge) * TimeSpan.TicksPerSecond)
+            : checked(StartedUtcTicks + (long)limits.Seconds * TimeSpan.TicksPerSecond);
         return TimeSpan.FromTicks(Math.Max(0, end - now));
     }
 
@@ -322,7 +327,9 @@ internal sealed record DevelopmentOrderOperationLedger(
         DevelopmentOrderApproval approval, OrderAgentCatalog catalog, OrderSelectionRecord recorded)
     {
         OrderCheck.Require(ArchiveHash == claim.ArchiveHash && PolicyHash == claim.Binding.PolicyHash
-            && CurrentLimits == approval.EffectiveLimits && Pending == recorded.Reservation
+            && (CurrentLimits == approval.EffectiveLimits || approval.BudgetPolicy.StatusProfile
+                && StatusContinuation is not null && CurrentLimits == OrderStatusContinuationGrant.Limits)
+            && Pending == recorded.Reservation
             && (Pending is null || Pending.OperationId == OperationId(claim.JobId, Sequence)),
             "ORDER_SELECTION_LEDGER_BINDING");
         recorded.Validate(claim, approval, catalog);
@@ -571,6 +578,35 @@ internal sealed record DevelopmentOrderOperationLedger(
         return Settle(new(2, reservation.OperationId, evidenceHash, "succeeded", outcome.ObservedUtcTicks))
             with
         { LatestGuestOutcome = outcome };
+    }
+
+    internal DevelopmentOrderOperationLedger ResumeStatusProjection(DevelopmentOrderClaim claim,
+        DevelopmentOrderApproval approval, OrderStatusContinuation continuation)
+    {
+        var selected = S01Selection ?? throw new InvalidOperationException("ORDER_STATUS_CONTINUATION_SELECTION");
+        continuation.Grant.Require(claim, approval, selected.Decision.Assignment.Agent);
+        var failure = continuation.Failure;
+        OrderCheck.Require(continuation.Version == 1 && StatusContinuation is null && AgentSelectionEnabled
+            && ArchiveHash == claim.ArchiveHash && PolicyHash == claim.Binding.PolicyHash
+            && CurrentLimits == OrderStatusAuthority.Limits && BudgetRevision == 0
+            && Sequence == 3 && S01Models == 2 && S01Guests == 1 && Models == 2 && Guests == 1
+            && ReservedSeconds == OrderStatusContinuation.PreviousCharge && Pending == failure.Reservation
+            && Pending is { Step: "S01", Kind: "guest", ReservedSeconds: 420 }
+            && failure.Kind == GuestFailureKind.ExecutionNonzero && failure.ArchiveHash == ArchiveHash
+            && failure.ReportHash == continuation.Grant.ReportHash && failure.ObservedUtcTicks >= LastUtcTicks
+            && continuation.Candidate == LatestCandidate && continuation.Candidate.ArtifactHash == continuation.Grant.CandidateHash
+            && continuation.Candidate.ValidateBinding(claim) == 2
+            && continuation.Model == LatestModelReservation && continuation.Completion == LatestModelCompletion
+            && continuation.Completion.Outcome == "succeeded" && LastOutcome == "succeeded"
+            && AcceptedS01 is null && AcceptedS02 is null && AcceptedOrder is null && LatestGuestOutcome is null
+            && BudgetStop is null && SoftStop is null && continuation.ObservedUtcTicks >= failure.ObservedUtcTicks
+            && continuation.ObservedUtcTicks >= continuation.Grant.Comment.CreatedAt.UtcTicks
+            && continuation.ObservedUtcTicks <= DateTime.MaxValue.Ticks - (long)OrderStatusContinuationGrant.Limits.Seconds * TimeSpan.TicksPerSecond,
+            "ORDER_STATUS_CONTINUATION_STATE");
+        var settled = Settle(new(2, failure.Reservation.OperationId,
+            DevelopmentJobState.Hash(Encoding.UTF8.GetBytes(continuation.Encode())), "failed", failure.ObservedUtcTicks));
+        return settled with { StatusContinuation = continuation, BudgetRevision = 1,
+            CurrentLimits = OrderStatusContinuationGrant.Limits, LastUtcTicks = continuation.ObservedUtcTicks };
     }
 
     // Bounded imported-S01 path only. The host checks protected receipt,

@@ -44,7 +44,8 @@ internal static partial class PersistenceBridgeProbe
     private static async Task<int> RunStatusAcceptanceCoreAsync(string[] args)
     {
         bool first = args[0] == "execution-status-start";
-        OrderCheck.Require(first ? args.Length == 6 : args[0] == "execution-status-resume" && args.Length == 7,
+        bool continuing = args[0] == "execution-status-continue";
+        OrderCheck.Require(first ? args.Length == 6 : (args[0] == "execution-status-resume" || continuing) && args.Length == 7,
             "ORDER_STATUS_COMMAND");
         string repo = Path.GetFullPath(args[1]);
         string hostCommit = args[2];
@@ -53,6 +54,10 @@ internal static partial class PersistenceBridgeProbe
         string contractHash = args[5];
         string jobId = first ? Guid.NewGuid().ToString("N") : args[6];
         const int issue = OrderStatusContract.Issue;
+        string boundHost = continuing ? OrderStatusContinuationGrant.LivePreviousHost : hostCommit;
+        OrderStatusContinuationGrant? continuationGrant = null;
+        OrderCheck.Require(!continuing || jobId == OrderStatusContinuationGrant.LiveJob
+            && hostCommit != boundHost && planHash == OrderStatusContinuationGrant.LivePlan, "ORDER_STATUS_CONTINUATION_JOB");
         OrderCheck.Require(OrderCheck.Commit(baseCommit) && OrderCheck.Hash(planHash) && OrderCheck.Hash(contractHash)
             && jobId.Length == 32 && Guid.TryParseExact(jobId, "N", out _) && jobId == jobId.ToLowerInvariant(), "ORDER_STATUS_COMMAND_IDENTITY");
         using var gateway = new GitHubIssueGateway();
@@ -68,7 +73,19 @@ internal static partial class PersistenceBridgeProbe
             OrderCheck.Require((existing is null || existing.Binding == approval.Binding)
                 && markers.Length == 1 && markers[0].CreatedAt == markers[0].UpdatedAt
                 && markers[0].CreatedAt >= approval.Comment.CreatedAt
-                && markers[0].Body == $"HaMi-Acceptance-Host: v1 {hostCommit} {planHash} {contractHash}", "ORDER_STATUS_HOST_AUTHORITY");
+                && markers[0].Body == $"HaMi-Acceptance-Host: v1 {boundHost} {planHash} {contractHash}", "ORDER_STATUS_HOST_AUTHORITY");
+            if (continuing)
+            {
+                var decisions = observed.Comments.Where(c => c.AuthorId == OrderStatusAuthority.OwnerId
+                    && c.AuthorLogin == OrderStatusAuthority.OwnerLogin && c.Body.Contains("HaMi-Status-Continuation", StringComparison.Ordinal)).ToArray();
+                OrderCheck.Require(decisions.Length == 1, "ORDER_STATUS_CONTINUATION_AUTHORITY");
+                var decision = decisions[0];
+                var grant = OrderStatusContinuationGrant.Reviewed(hostCommit, decision);
+                OrderCheck.Require(decision.CreatedAt == decision.UpdatedAt && decision.CreatedAt >= markers[0].CreatedAt
+                    && decision.CreatedAt <= observed.ObservedAt && decision.Body == grant.Marker(approval.Binding)
+                    && (continuationGrant is null || continuationGrant == grant), "ORDER_STATUS_CONTINUATION_AUTHORITY");
+                continuationGrant = grant;
+            }
             return approval;
         }
 
@@ -91,14 +108,14 @@ internal static partial class PersistenceBridgeProbe
         var archive = owner.RequireArchivedOrder();
         approval = DevelopmentOrderApproval.RestoreStatus(approval, archive);
         OrderCheck.Require(root == DevelopmentJobStateRoot.PreparePairAcceptanceWorkspace(jobId, first, issue), "ORDER_STATUS_WORKSPACE");
-        PairAcceptanceEntry.RequireHostBinding(root, claim, hostCommit, first);
+        PairAcceptanceEntry.RequireHostBinding(root, claim, boundHost, first);
         var catalog = OrderAgentCatalog.CreateStatus(OrderStatusAuthority.Model);
         Console.WriteLine($"STATUS_HOST_READY: issue=83; job={jobId}; host={hostCommit}; plan={planHash}");
 
         async Task RequireCurrentAuthorityAsync()
         {
             _ = DevelopmentJobStateRoot.PreparePairAcceptanceWorkspace(jobId, false, issue);
-            PairAcceptanceEntry.RequireHostBinding(root, claim, hostCommit, false);
+            PairAcceptanceEntry.RequireHostBinding(root, claim, boundHost, false);
             store.RequireAcceptanceBackendIdle(issue);
             var live = await AuthorityAsync(claim);
             _ = DevelopmentOrderApproval.RestoreStatus(live, archive);
@@ -138,13 +155,35 @@ internal static partial class PersistenceBridgeProbe
             Func<DevelopmentJobStateStore.Lease, DevelopmentOrderOperationLedger, OrderGuestOutcome> observer = Observe;
             var actor = host.System.ActorOf(Props.Create(() => new BridgeActor(claim, archive, archive.EffectiveLimits,
                 approval.BudgetPolicy, owner, false, false, false, root, null, null, CancellationToken.None,
-                null, null, false, false, false, approval, catalog, true, observer)), "bridge");
+                null, null, false, false, false, approval, catalog, true, observer, continuationGrant)), "bridge");
             Task<BridgeState> Ask(object command) => AskImportAsync(host, actor, command);
             var current = await Ask(new ReadState());
             host.Guard.RequireObserved();
             OrderCheck.Require(first ? current.Stage == 0 : current.Stage != 0, "ORDER_STATUS_START");
             if (first)
                 current = await Ask(new Advance(DevelopmentOrderOperationLedger.EncodeStart(new(1, claim.ArchiveHash, DateTime.UtcNow.Ticks))));
+            if (continuing)
+            {
+                var grant = continuationGrant ?? throw new InvalidOperationException("ORDER_STATUS_CONTINUATION_AUTHORITY");
+                await RequireCurrentAuthorityAsync();
+                var existing = current.Ledger.StatusContinuation;
+                if (existing is null)
+                {
+                    var continuation = OrderStatusContinuation.Create(owner, current.Ledger, grant, DateTime.UtcNow.Ticks);
+                    _ = current.Ledger.ResumeStatusProjection(claim, approval, continuation);
+                    await DevelopmentSandboxRunner.RequireProtectedGuestFailureAsync(owner, continuation.Failure, CancellationToken.None);
+                    await RequireCurrentAuthorityAsync();
+                    var expected = current.Ledger.ResumeStatusProjection(claim, approval, continuation);
+                    current = await Ask(new ContinueStatus(continuation));
+                    OrderCheck.Require(current.Ledger == expected, "ORDER_STATUS_CONTINUATION_ACK");
+                    Console.WriteLine(FormattableString.Invariant($"STATUS_CONTINUATION: job={jobId}; sequence={current.Ledger.Sequence}; models={current.Ledger.Models}; guests={current.Ledger.Guests}; reservedSeconds={current.Ledger.ReservedSeconds}; budgetRevision={current.Ledger.BudgetRevision}"));
+                }
+                else
+                {
+                    OrderCheck.Require(existing.Grant == grant, "ORDER_STATUS_CONTINUATION_AUTHORITY");
+                    await DevelopmentSandboxRunner.RequireProtectedGuestFailureAsync(owner, existing.Failure, CancellationToken.None);
+                }
+            }
             OrderStatusVerificationContext ContextFor(string step) => StatusContext(owner, approval, catalog,
                 current, current.Ledger, step, Observe);
 
@@ -200,8 +239,9 @@ internal static partial class PersistenceBridgeProbe
                 var files = OrderStatusVerifier.Prepare(owner, context, step);
                 var request = OrderStatusVerifier.ProposeGuest(owner, context, step, DateTime.UtcNow.Ticks);
                 var admission = DevelopmentOrderAdmission.Decide(claim, current.Ledger, request, OrderStatusVerifier.RequiredAfter(step, "guest"));
-                string source = Path.Combine(root, "status-source-" + step);
-                string results = Path.Combine(root, "status-results-" + step);
+                string suffix = step == "S01" && current.Ledger.StatusContinuation is not null ? "S01-correction" : step;
+                string source = Path.Combine(root, "status-source-" + suffix);
+                string results = Path.Combine(root, "status-results-" + suffix);
                 foreach (string dir in new[] { source, results })
                 {
                     OrderCheck.Require(!Directory.Exists(dir) && !File.Exists(dir) && new DirectoryInfo(dir).LinkTarget is null,

@@ -950,6 +950,21 @@ internal static class DevelopmentSandboxRunner
         return observations;
     }
 
+    internal static async Task RequireProtectedGuestFailureAsync(DevelopmentJobStateStore.Lease owner,
+        OrderGuestFailure failure, CancellationToken cancellationToken)
+    {
+        byte[] original = owner.RequireOrderGuestFailure(failure);
+        using var safety = new DevelopmentOrderSafetyWindow(TimeSpan.FromSeconds(150));
+        safety.Start();
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(safety.Token, cancellationToken);
+        using var backend = owner.AcquireOrderSandboxBackend();
+        var observed = await SbxWithCancellationAsync(safety.Limit(TimeSpan.FromSeconds(30)), linked.Token,
+            ["inspect", RecoverySandboxName(failure.RunId)], safety);
+        safety.Check();
+        OrderCheck.Require(IsConfirmedAbsent(failure.RunId, observed.ExitCode, observed.Output, observed.Error)
+            && original.AsSpan().SequenceEqual(owner.RequireOrderGuestFailure(failure)), "ORDER_STATUS_FAILURE_ABSENCE");
+    }
+
     private static string RecoverySandboxName(string runId)
     {
         if (!DevelopmentPublicationPolicy.IsSha(runId, 32) || runId != runId.ToLowerInvariant())

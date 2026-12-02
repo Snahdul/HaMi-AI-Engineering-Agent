@@ -426,12 +426,13 @@ internal static partial class PersistenceBridgeProbe
     }
 
     private static IActorRef SelectionFixtureActor(OrderJournalHost host, DevelopmentJobStateStore.Lease owner,
-        string root, DevelopmentOrderApproval approval, OrderAgentCatalog catalog, bool pairExecution = false, bool statusExecution = false)
+        string root, DevelopmentOrderApproval approval, OrderAgentCatalog catalog, bool pairExecution = false, bool statusExecution = false,
+        OrderStatusContinuationGrant? continuationGrant = null)
     {
         var claim = owner.CurrentOrder ?? throw new InvalidOperationException("Claim missing.");
         var archive = owner.RequireArchivedOrder();
         return host.System.ActorOf(Props.Create(() => new BridgeActor(claim, archive, archive.EffectiveLimits,
             approval.BudgetPolicy, owner, pairExecution, false, pairExecution, root, null, null, CancellationToken.None,
-            null, null, false, false, false, approval, catalog, statusExecution)), "bridge");
+            null, null, false, false, false, approval, catalog, statusExecution, null, continuationGrant)), "bridge");
     }
 }

@@ -294,11 +294,22 @@ internal static class DevelopmentOrderModelDispatch
         string input = accepted is null ? baseline : OrderCandidateCheckpoint.FormatterInputHash(claim, accepted);
         _ = deadline.Limit(TimeSpan.FromSeconds(1));
         owner.ConsumeFreshStatusDispatch(acknowledged, reservation);
-        string generated = await (live
-            ? generator.GenerateStatusReservedAsync(context.Approval.Order, reservation.Step, context.Catalog,
-                assignment.Agent, predecessor, deadline.Token)
-            : generator.GenerateStatusOfflineAsync(context.Approval.Order, reservation.Step, context.Catalog,
-                assignment.Agent, predecessor, deadline.Token)).WaitAsync(deadline.Token);
+        string generated;
+        if (first && context.Before.StatusContinuation is { } correction)
+        {
+            string failed = DecodeSource(owner.RequireOrderCandidate(correction.Candidate));
+            generated = await (live
+                ? generator.GenerateStatusProjectionCorrectionReservedAsync(context.Approval.Order, context.Catalog,
+                    assignment.Agent, failed, correction.Candidate.ArtifactHash, correction.Grant.VerifierLine, deadline.Token)
+                : generator.GenerateStatusProjectionCorrectionOfflineAsync(context.Approval.Order, context.Catalog,
+                    assignment.Agent, failed, correction.Candidate.ArtifactHash, correction.Grant.VerifierLine, deadline.Token)).WaitAsync(deadline.Token);
+        }
+        else
+            generated = await (live
+                ? generator.GenerateStatusReservedAsync(context.Approval.Order, reservation.Step, context.Catalog,
+                    assignment.Agent, predecessor, deadline.Token)
+                : generator.GenerateStatusOfflineAsync(context.Approval.Order, reservation.Step, context.Catalog,
+                    assignment.Agent, predecessor, deadline.Token)).WaitAsync(deadline.Token);
         _ = deadline.Limit(TimeSpan.FromSeconds(1));
         byte[] bytes = Utf8.GetBytes(generated);
         _ = DecodeSource(bytes);

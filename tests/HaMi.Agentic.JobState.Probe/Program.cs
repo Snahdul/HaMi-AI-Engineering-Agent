@@ -22,13 +22,24 @@ internal static class Program
             return 0;
         }
 
+        if (args.Length == 2 && args[0] == "execution-status-continuation-marker")
+        {
+            OrderCheck.Require(OrderCheck.Commit(args[1]) && args[1] != OrderStatusContinuationGrant.LivePreviousHost,
+                "ORDER_STATUS_CONTINUATION_HOST");
+            // Preview only; the native host still requires an authentic owner comment.
+            var preview = OrderStatusContinuationGrant.Reviewed(args[1], new(0, 0, "", "", default, default));
+            Console.WriteLine(preview.Marker(OrderStatusContinuationGrant.LivePlan));
+            return 0;
+        }
+
         if (args.Length == 6 && args[0] == "execution-status-start"
-            || args.Length == 7 && args[0] == "execution-status-resume")
+            || args.Length == 7 && args[0] is "execution-status-resume" or "execution-status-continue")
             return await PersistenceBridgeProbe.RunStatusAcceptanceAsync(args);
 
-        if (args.Length == 2 && args[0] == "execution-status-execution-self-test")
+        if (args.Length == 2 && args[0] is "execution-status-execution-self-test" or "execution-status-correction-self-test")
         {
-            await PersistenceBridgeProbe.SelfTestStatusExecutionAsync(Path.GetFullPath(args[1]));
+            await PersistenceBridgeProbe.SelfTestStatusExecutionAsync(Path.GetFullPath(args[1]),
+                correction: args[0] == "execution-status-correction-self-test");
             return 0;
         }
 
