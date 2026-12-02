@@ -130,6 +130,7 @@ PROBE_GROUPS = (
 
 def shadow_plan(changes, matrix):
     dimensions = {}
+    affected_paths = set()
 
     def result(reason, groups=PROBE_GROUPS, profile=FULL):
         # Platform candidates describe the reviewed scope, not skip permission.
@@ -141,6 +142,7 @@ def shadow_plan(changes, matrix):
         }
         return {"mode": "shadow", "profile": profile, "reason": reason,
                 "groupDimensions": dimensions,
+                "affectedPaths": sorted(affected_paths),
                 "platformCandidates": platforms,
                 "groups": list(groups),
                 "omittedGroups": [g for g in PROBE_GROUPS if g not in groups],
@@ -181,14 +183,46 @@ def shadow_plan(changes, matrix):
                 or any(part in ("", ".", "..") for part in path.split("/"))
                 or any(ord(char) < 32 or ord(char) == 127 for char in path)
                 or not isinstance(entry, dict)
-                or set(entry) != {"groups", "reason"}
+                or set(entry) != {"groups", "reason", "dependentPaths"}
                 or not isinstance(entry["groups"], list)
-                or not entry["groups"]
                 or any(not isinstance(g, str) or g not in PROBE_GROUPS
                        for g in entry["groups"])
                 or len(set(entry["groups"])) != len(entry["groups"])
-                or not isinstance(entry["reason"], str) or not entry["reason"]):
+                or not isinstance(entry["reason"], str) or not entry["reason"]
+                or not isinstance(entry["dependentPaths"], list)
+                or any(not isinstance(p, str) or p not in matrix["paths"]
+                       for p in entry["dependentPaths"])
+                or len(set(entry["dependentPaths"])) != len(entry["dependentPaths"])):
             return result("invalid-matrix")
+
+    # Reverse dependency closure over exact reviewed inputs. An unknown
+    # dependency, cycle or entry without any reachable tests cannot narrow CI.
+    resolved = {}
+    active = set()
+
+    def resolve(path):
+        if path in active:
+            raise ValueError("cyclic impact graph")
+        if path not in resolved:
+            active.add(path)
+            entry = matrix["paths"][path]
+            groups = set(entry["groups"])
+            inputs = {path}
+            for dependent in entry["dependentPaths"]:
+                inherited, visited = resolve(dependent)
+                groups.update(inherited)
+                inputs.update(visited)
+            active.remove(path)
+            if not groups:
+                raise ValueError("impact path without test coverage")
+            resolved[path] = groups, inputs
+        return resolved[path]
+
+    try:
+        for path in matrix["paths"]:
+            resolve(path)
+    except (ValueError, RecursionError):
+        return result("invalid-impact-graph")
     dimensions = matrix["groupDimensions"]
     if not isinstance(changes, list) or not changes:
         return result("missing-or-empty-diff")
@@ -204,7 +238,9 @@ def shadow_plan(changes, matrix):
         seen.add(path)
         if path not in matrix["paths"]:
             return result("unreviewed-path")
-        selected.update(matrix["paths"][path]["groups"])
+        groups, inputs = resolved[path]
+        selected.update(groups)
+        affected_paths.update(inputs)
     if not selected or selected == set(PROBE_GROUPS):
         return result("all-groups-required")
     return result("reviewed-path-union",
@@ -257,7 +293,7 @@ def shadow_self_test():
     # Synthetic second mapping tests deterministic dependency union, not an
     # additional production allowlist entry.
     fixture = copy.deepcopy(matrix)
-    fixture["paths"]["fixture.cs"] = {"groups": ["ownership"], "reason": "fixture"}
+    fixture["paths"]["fixture.cs"] = {"groups": ["ownership"], "reason": "fixture", "dependentPaths": []}
     union = shadow_plan([("M", "fixture.cs"), ("M", path)], fixture)
     require(union["groups"] == ["ownership"] + plan["groups"])
     require(union == shadow_plan([("M", path), ("M", "fixture.cs")], fixture))
@@ -284,7 +320,42 @@ def shadow_self_test():
         broken = copy.deepcopy(matrix)
         broken["paths"][path]["groups"] = value
         require_full([("M", path)], broken)
-    print("PASS: shadow matrix, dependency union, mandatory gates and full fallback.")
+    specialist = DEV + "OrderStatusSpecialists.cs"
+    status_groups = ["status-authority", "status-journal", "status-verifier",
+                     "status-execution", "status-correction"]
+    for prompt in ("OrderStatusProjection", "OrderStatusFormatter"):
+        prompt_path = "prompts/development/" + prompt + ".prompty"
+        candidate = shadow_plan([("M", prompt_path)], matrix)
+        require(candidate["groups"] == status_groups)
+        require(candidate["affectedPaths"] == sorted([prompt_path, specialist]))
+        require(candidate["platformCandidates"] == {"linux": status_groups,
+                                                    "windows": status_groups})
+        require(candidate["groups"] == shadow_plan([("M", specialist)], matrix)["groups"])
+        for bad in ([prompt_path], ["missing.cs"], [specialist, specialist], [None]):
+            broken = copy.deepcopy(matrix)
+            broken["paths"][prompt_path]["dependentPaths"] = bad
+            require_full([("M", prompt_path)], broken)
+        broken = copy.deepcopy(matrix)
+        broken["paths"][specialist]["dependentPaths"] = [prompt_path]
+        require_full([("M", prompt_path)], broken)
+    selection_prompt = "prompts/development/OrderAgentSelection.prompty"
+    require(shadow_plan([("M", selection_prompt)], matrix)["groups"]
+            == ["selection-journal", "selection-pair"] + status_groups)
+    require_full([("M", specialist), ("M", DEV + "DevelopmentJobStateStore.cs")])
+    require_full([("M", specialist), ("M", DEV + "OrderAgentSelection.cs")])
+    require(probe_group_output("budget-rules", "PROBE_START: budget-rules\n"
+                               "PROBE_GROUP_START: budget-rules\n"
+                               "PROBE_GROUP_PASS: budget-rules; elapsedMs=39\n"
+                               "PROBE_PASS: budget-rules; elapsedMs=41\n"))
+    require(not probe_group_output("budget-rules", "PROBE_PASS: budget-rules; elapsedMs=41\n"))
+    require(not probe_group_output("budget-rules", "PROBE_GROUP_START: ownership\n"
+                                   "PROBE_GROUP_PASS: budget-rules; elapsedMs=39\n"
+                                   "PROBE_PASS: budget-rules; elapsedMs=41\n"))
+    require(valid_probe_groups(["profile-contract", "budget-rules"]))
+    for invalid in ([], ["unknown"], ["budget-rules", "budget-rules"]):
+        require(not valid_probe_groups(invalid))
+    print("PASS: shadow matrix, transitive dependency union, platform candidates, mandatory gates and full fallback.")
+    print("PASS: explicit probe execution contract (inventory, group identity, fail closed).")
 
 
 
@@ -652,7 +723,61 @@ def cumulative_self_test():
     print("PASS: shadow composition, event binding and no selection authorization.")
 
 
+def valid_probe_groups(groups):
+    return (bool(groups) and all(g in PROBE_GROUPS for g in groups)
+            and len(groups) == len(set(groups)))
+
+
+def probe_group_output(group, output):
+    lines = output.splitlines()
+    starts = [line for line in lines if line.startswith("PROBE_START:")]
+    group_starts = [line for line in lines if line.startswith("PROBE_GROUP_START:")]
+    group_passes = [line for line in lines if line.startswith("PROBE_GROUP_PASS:")]
+    passes = [line for line in lines if line.startswith("PROBE_PASS:")]
+    return (starts == ["PROBE_START: " + group]
+            and group_starts == ["PROBE_GROUP_START: " + group]
+            and len(group_passes) == 1
+            and re.fullmatch(r"PROBE_GROUP_PASS: " + re.escape(group)
+                             + r"; elapsedMs=[0-9]+(?:; scenarios=[0-9]+)?", group_passes[0]) is not None
+            and len(passes) == 1
+            and re.fullmatch(r"PROBE_PASS: " + re.escape(group)
+                             + r"; elapsedMs=[0-9]+", passes[0]) is not None
+            and lines.index(starts[0]) < lines.index(group_starts[0])
+            < lines.index(group_passes[0]) < lines.index(passes[0]))
+
+
+def run_probe_groups(groups):
+    # Explicit offline operator execution only. This command neither consumes
+    # a shadow plan as authority nor emits a required check or CI skip signal.
+    if not valid_probe_groups(groups):
+        return 2
+    project = "tests/HaMi.Agentic.JobState.Probe/HaMi.Agentic.JobState.Probe.csproj"
+    command = ["dotnet", "run", "--project", project, "--configuration", "Release", "--no-build", "--"]
+    try:
+        inventory = subprocess.run(command + ["--list-groups"], check=True,
+                                   stdout=subprocess.PIPE, text=True, errors="replace", timeout=30)
+        if inventory.stdout.splitlines() != list(PROBE_GROUPS):
+            print("Probe inventory mismatch.", file=sys.stderr)
+            return 1
+        for group in PROBE_GROUPS:
+            if group not in groups:
+                continue
+            result = subprocess.run(command + ["--group", group], check=False,
+                                    stdout=subprocess.PIPE, text=True, errors="replace")
+            print(result.stdout, end="", flush=True)
+            if result.returncode != 0 or not probe_group_output(group, result.stdout):
+                print("Probe group failed or incomplete: " + group, file=sys.stderr)
+                return 1
+        print("PROBE_SELECTION_PASS: " + ",".join(g for g in PROBE_GROUPS if g in groups))
+        return 0
+    except (OSError, subprocess.SubprocessError):
+        print("Probe execution unavailable.", file=sys.stderr)
+        return 1
+
+
 def main():
+    if len(sys.argv) >= 2 and sys.argv[1] == "--run-probe-groups":
+        sys.exit(run_probe_groups(sys.argv[2:]))
     if len(sys.argv) == 3 and sys.argv[1] == "--observe-shadow":
         print(json.dumps(observe_shadow_environment(sys.argv[2]), sort_keys=True))
         return

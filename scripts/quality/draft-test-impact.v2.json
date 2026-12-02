@@ -334,19 +334,74 @@
         "journal-admission",
         "journal-efficiency"
       ],
-      "reason": "Test-only reducer fixtures; journal replay, reservation, evidence, budget and acceptance depend on the same ledger. Retain the complete CLI development self-test."
+      "reason": "Test-only reducer fixtures; journal replay, reservation, evidence, budget and acceptance depend on the same ledger. Retain the complete CLI development self-test.",
+      "dependentPaths": []
     },
     "tests/HaMi.Agentic.JobState.Probe/AutonomousCorrectionBudgetProbe.cs": {
       "groups": [
         "budget-rules"
       ],
-      "reason": "Test-only reducer fixture. Called by the budget-rules group (and explicit offline operator self-test); production dependency changes remain Full."
+      "reason": "Test-only reducer fixture. Called by the budget-rules group (and explicit offline operator self-test); production dependency changes remain Full.",
+      "dependentPaths": []
     },
     "tests/HaMi.Agentic.JobState.Probe/AutonomousCorrectionAdmissionProbe.cs": {
       "groups": [
         "budget-rules"
       ],
-      "reason": "Test-only reducer fixture. Called by the budget-rules group (and explicit offline operator self-test); production dependency changes remain Full."
+      "reason": "Test-only reducer fixture. Called by the budget-rules group (and explicit offline operator self-test); production dependency changes remain Full.",
+      "dependentPaths": []
+    },
+    "src/HaMi.Agentic.Cli/Features/Development/OrderStatusSpecialists.cs": {
+      "groups": [
+        "status-authority",
+        "status-journal",
+        "status-verifier",
+        "status-execution",
+        "status-correction"
+      ],
+      "reason": "Bounded #83 specialists: catalog creation and specialist configuration hashes feed status authority, selection journal, verifier, execution and correction. Retain the full CLI development self-test (including specialist fixtures). Shared admission, dispatch, storage and policy implementations remain Full.",
+      "dependentPaths": []
+    },
+    "prompts/development/OrderStatusProjection.prompty": {
+      "groups": [],
+      "reason": "Embedded resource loaded by OrderStatusSpecialists.Require; specialist identity and configuration flow through the catalog and status verifier/execution. Follow the reviewed dependent path.",
+      "dependentPaths": [
+        "src/HaMi.Agentic.Cli/Features/Development/OrderStatusSpecialists.cs"
+      ]
+    },
+    "prompts/development/OrderStatusFormatter.prompty": {
+      "groups": [],
+      "reason": "Embedded resource loaded by OrderStatusSpecialists.Require; specialist identity and configuration flow through the catalog and status verifier/execution. Follow the reviewed dependent path.",
+      "dependentPaths": [
+        "src/HaMi.Agentic.Cli/Features/Development/OrderStatusSpecialists.cs"
+      ]
+    },
+    "prompts/development/OrderAgentSelection.prompty": {
+      "groups": [
+        "selection-journal",
+        "selection-pair",
+        "status-authority",
+        "status-journal",
+        "status-verifier",
+        "status-execution",
+        "status-correction"
+      ],
+      "reason": "Embedded selection prompt used by OrderAgentSelection; ConfigurationHash is bound through OrderSelectionIntent.Create, including status authority and verifier; pair and status selection/recovery/execution depend on it. Full CLI development self-test remains required.",
+      "dependentPaths": []
+    },
+    "src/HaMi.Agentic.Cli/Features/Development/OrderStatusAuthorityTests.cs": {
+      "groups": [
+        "status-authority"
+      ],
+      "reason": "Existing offline status-authority test entry point in Program; no production implementation change.",
+      "dependentPaths": []
+    },
+    "tests/HaMi.Agentic.JobState.Probe/OrderStatusVerifierTests.cs": {
+      "groups": [
+        "status-verifier"
+      ],
+      "reason": "Existing isolated verifier test entry point in Program; no production implementation change.",
+      "dependentPaths": []
     }
   }
 }
