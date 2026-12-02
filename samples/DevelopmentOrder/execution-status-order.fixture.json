@@ -1,0 +1,124 @@
+{
+  "schemaVersion": 1,
+  "revision": 1,
+  "repository": "Snahdul/HaMi-AI-Engineering-Agent",
+  "issueNumber": 83,
+  "title": "[Task] Developer – read-only execution status projection and operator report",
+  "baseCommit": "e41bad429854b2a83323beff9ec683984f125a5d",
+  "goal": "Implement the two new read-only BCL-only execution status production files for issue #83. Use trusted host-projected numeric and typed data; no file/network/process/tool/log sink effects, no raw model data, identifiers, paths, secrets or invented actual calls, elapsed time or costs. Preserve approved inputs and all other repository bytes. This sample is a structural fixture, not a live approved baseline.",
+  "context": [
+    {
+      "reference": "https://github.com/Snahdul/HaMi-AI-Engineering-Agent/issues/83",
+      "description": "Reviewed requirements and exact API. Baseline references designate absent files; the future host must prove absence from the actual pinned tree."
+    },
+    {
+      "reference": "samples/DevelopmentOrder/ExecutionStatus/",
+      "description": "Independent .NET 11 verifier assets: projection, formatter, and cumulative FINAL. The structural fixture base is not the eventual live baseline."
+    }
+  ],
+  "decisions": [
+    {
+      "id": "reservation-not-usage",
+      "decision": "Report reserved operations, not provider calls or actual cost/time.",
+      "rationale": "Reservation is the durable fact, even when effect is unknown. UnreservedSeconds is total minus reserved, not dispatch allowance.",
+      "alternatives": [
+        "Report charged reservations as actual usage; rejected."
+      ]
+    },
+    {
+      "id": "projection-before-format",
+      "decision": "Accept the immutable projection before generating the formatter.",
+      "rationale": "Formatter must consume accepted S01 bytes and cannot redefine state.",
+      "alternatives": [
+        "Generate both in one step; rejected for this sequential acceptance."
+      ]
+    }
+  ],
+  "contractId": "execution-status",
+  "limits": {
+    "modelCalls": 4,
+    "sandboxRuns": 3,
+    "elapsedSeconds": 1800
+  },
+  "steps": [
+    {
+      "id": "S01",
+      "objective": "Implement the exact internal OrderExecutionStatus.Project API and immutable properties/enums specified in #83: distinguish selection, generation, guest reservations and unique assignments. Include pending selection in the selection count. Apply completed, pending, await-budget, review-required, active priority and reject invalid inputs with ArgumentException or subtype. Use overflow-safe arithmetic and the specified two-step bounds; no clamping or side effects.",
+      "dependsOn": [],
+      "competencies": [
+        "csharp",
+        "domain-logic"
+      ],
+      "inputs": [
+        {
+          "source": "baseline",
+          "id": "status-projection-baseline",
+          "stepId": null
+        }
+      ],
+      "outputs": [
+        "status-projection-source"
+      ],
+      "allowedWritePaths": [
+        "src/HaMi.Agentic.Cli/Features/Development/OrderExecutionStatus.cs"
+      ],
+      "verifier": "status-projection",
+      "criteria": [
+        {
+          "id": "C01",
+          "text": "Trusted projection harness passes 12 valid and 21 invalid cases; only the new S01 path is written."
+        }
+      ],
+      "maxModelCalls": 2,
+      "maxSandboxRuns": 1
+    },
+    {
+      "id": "S02",
+      "objective": "Implement internal static OrderExecutionStatusFormatter.Format(OrderExecutionStatus status) per #83. Emit the exact fixed ORDER_STATUS labels, lower-case state and pending labels, invariant decimal integers without grouping or newlines. No new status decision or ledger access; accepted projection source bytes stay unchanged.",
+      "dependsOn": [
+        "S01"
+      ],
+      "competencies": [
+        "csharp",
+        "observability"
+      ],
+      "inputs": [
+        {
+          "source": "baseline",
+          "id": "status-formatter-baseline",
+          "stepId": null
+        },
+        {
+          "source": "step",
+          "id": "status-projection-source",
+          "stepId": "S01"
+        }
+      ],
+      "outputs": [
+        "status-formatter-source"
+      ],
+      "allowedWritePaths": [
+        "src/HaMi.Agentic.Cli/Features/Development/OrderExecutionStatusFormatter.cs"
+      ],
+      "verifier": "status-formatter",
+      "criteria": [
+        {
+          "id": "C02",
+          "text": "Trusted formatter harness passes 8 exact output cases in 3 cultures; accepted S01 bytes remain unchanged."
+        }
+      ],
+      "maxModelCalls": 2,
+      "maxSandboxRuns": 1
+    }
+  ],
+  "finalVerification": {
+    "verifier": "status-final",
+    "criteria": [
+      {
+        "id": "C03",
+        "text": "Independent cumulative .NET 11 checks pass in a fresh isolated guest with exact stdout HaMi execution status final passed; only the two new files, accepted bytes, unchanged baseline and trusted assets, confirmed cleanup."
+      }
+    ],
+    "maxSandboxRuns": 1
+  }
+}

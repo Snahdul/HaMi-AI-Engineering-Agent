@@ -171,6 +171,7 @@ internal static class DevelopmentOrderModelDispatch
         using var deadline = DevelopmentOrderDispatchDeadline.Start(acknowledged, reservation, cancellationToken);
         var archive = owner.RequireArchivedOrder();
         DevelopmentOrderClaim claim = owner.CurrentOrder ?? throw new InvalidOperationException("Order claim missing.");
+        OrderCheck.Require(claim.Binding.IssueNumber != OrderStatusContract.Issue, "ORDER_STATUS_DISPATCH_CONTEXT");
         bool formatter = accepted is not null || imported is not null;
         string step = formatter ? "S02" : "S01";
         string baselineHash = formatter ? claim.Binding.FormatterBaselineHash : claim.Binding.CalculatorBaselineHash;
@@ -251,6 +252,83 @@ internal static class DevelopmentOrderModelDispatch
         // Caller must persist checkpoint then completion under the same
         // lease. A crash before those acknowledgements is still pending.
         return new(checkpoint, completion);
+    }
+
+    // The offline and real status entries share the same reservation and
+    // evidence path. Only the authorized live host uses the native client.
+    internal static Task<OrderModelDispatchResult> RunStatusOfflineAsync(
+        DevelopmentJobStateStore.Lease owner, OrderStatusVerificationContext context,
+        DevelopmentOrderOperationLedger acknowledged, OrderOperationReservation reservation,
+        DevelopmentAiGenerator generator, CancellationToken cancellationToken) =>
+        RunStatusCoreAsync(owner, context, acknowledged, reservation, generator, false, cancellationToken);
+
+    internal static async Task<OrderModelDispatchResult> RunStatusReservedAsync(
+        DevelopmentJobStateStore.Lease owner, OrderStatusVerificationContext context,
+        DevelopmentOrderOperationLedger acknowledged, OrderOperationReservation reservation,
+        string apiKey, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        using var client = DevelopmentAiGenerator.CreateReservedClient(apiKey);
+        var generator = new DevelopmentAiGenerator(client, OrderStatusAuthority.Model);
+        return await RunStatusCoreAsync(owner, context, acknowledged, reservation, generator, true, cancellationToken);
+    }
+
+    private static async Task<OrderModelDispatchResult> RunStatusCoreAsync(
+        DevelopmentJobStateStore.Lease owner, OrderStatusVerificationContext context,
+        DevelopmentOrderOperationLedger acknowledged, OrderOperationReservation reservation,
+        DevelopmentAiGenerator generator, bool live, CancellationToken cancellationToken)
+    {
+        using var deadline = DevelopmentOrderDispatchDeadline.Start(acknowledged, reservation, cancellationToken);
+        var claim = owner.CurrentOrder ?? throw new InvalidOperationException("Order claim missing.");
+        var assignment = OrderStatusVerifier.RequireGenerationOrigin(owner, context, reservation.Step);
+        var expected = context.Before.Propose(claim.JobId, reservation.Step, "model", 90,
+            reservation.ObservedUtcTicks, OrderOperationAgentBinding.FromAssignment(assignment));
+        var admission = DevelopmentOrderAdmission.Decide(claim, context.Before, expected,
+            OrderStatusVerifier.RequiredAfter(reservation.Step, "model"));
+        OrderCheck.Require(reservation == expected && acknowledged == admission.Ledger && acknowledged.Pending == reservation
+            && generator.ModelId == assignment.Agent.Model, "ORDER_STATUS_MODEL_ACK");
+        bool first = reservation.Step == "S01";
+        var accepted = first ? null : context.Before.AcceptedS01 ?? throw new InvalidOperationException("ORDER_STATUS_PROJECTION_HISTORY");
+        string? predecessor = accepted is null ? null : DecodeSource(owner.RequireOrderCandidate(accepted.Candidate));
+        string baseline = first ? claim.Binding.CalculatorBaselineHash : claim.Binding.FormatterBaselineHash;
+        string input = accepted is null ? baseline : OrderCandidateCheckpoint.FormatterInputHash(claim, accepted);
+        _ = deadline.Limit(TimeSpan.FromSeconds(1));
+        owner.ConsumeFreshStatusDispatch(acknowledged, reservation);
+        string generated;
+        if (first && context.Before.StatusContinuation is { } correction)
+        {
+            string failed = DecodeSource(owner.RequireOrderCandidate(correction.Candidate));
+            generated = await (live
+                ? generator.GenerateStatusProjectionCorrectionReservedAsync(context.Approval.Order, context.Catalog,
+                    assignment.Agent, failed, correction.Candidate.ArtifactHash, correction.Grant.VerifierLine, deadline.Token)
+                : generator.GenerateStatusProjectionCorrectionOfflineAsync(context.Approval.Order, context.Catalog,
+                    assignment.Agent, failed, correction.Candidate.ArtifactHash, correction.Grant.VerifierLine, deadline.Token)).WaitAsync(deadline.Token);
+        }
+        else
+            generated = await (live
+                ? generator.GenerateStatusReservedAsync(context.Approval.Order, reservation.Step, context.Catalog,
+                    assignment.Agent, predecessor, deadline.Token)
+                : generator.GenerateStatusOfflineAsync(context.Approval.Order, reservation.Step, context.Catalog,
+                    assignment.Agent, predecessor, deadline.Token)).WaitAsync(deadline.Token);
+        _ = deadline.Limit(TimeSpan.FromSeconds(1));
+        byte[] bytes = Utf8.GetBytes(generated);
+        _ = DecodeSource(bytes);
+        var candidate = new OrderCandidateCheckpoint(first ? 1 : 2, claim.ArchiveHash, reservation.OperationId,
+            reservation.Step, first ? OrderStatusContract.ProjectionPath : OrderStatusContract.FormatterPath,
+            baseline, input, bytes.Length, DevelopmentJobState.Hash(bytes), "Generated", DateTime.UtcNow.Ticks);
+        var checkpointed = acknowledged.Checkpoint(claim, candidate);
+        owner.RequireOrderModelDispatch(reservation, accepted);
+        owner.StoreOrderCandidate(candidate, bytes);
+        _ = deadline.Limit(TimeSpan.FromSeconds(1));
+        var evidence = new OrderOperationEvidence(first ? 2 : 3, claim.ArchiveHash, reservation,
+            first ? OrderOperationEvidence.GeneratedObserver : OrderOperationEvidence.FormatterGeneratedObserver,
+            "succeeded", baseline, input, candidate.ArtifactHash, DateTime.UtcNow.Ticks);
+        var completion = evidence.Completion();
+        _ = checkpointed.Complete(completion);
+        OrderCheck.Require(owner.StoreOrderOperationEvidence(evidence, candidate, accepted) == completion,
+            "ORDER_STATUS_MODEL_EVIDENCE");
+        _ = deadline.Limit(TimeSpan.FromSeconds(1));
+        return new(candidate, completion);
     }
 
     private static string DecodeSource(byte[] bytes)

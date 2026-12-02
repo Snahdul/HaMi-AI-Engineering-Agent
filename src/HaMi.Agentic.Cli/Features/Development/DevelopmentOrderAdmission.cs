@@ -15,6 +15,10 @@ internal static class DevelopmentOrderAdmission
         var action = DevelopmentOrderWorkflow.Select(claim, before);
         (string Step, string Kind)[] required = (action, request.Step, request.Kind) switch
         {
+            (OrderWorkflowAction.GenerateCalculator, "S01", "selection") when before.AgentSelectionEnabled =>
+                [("S01", "model"), ("S01", "guest"), ("S02", "model"), ("S02", "guest"), ("FINAL", "guest")],
+            (OrderWorkflowAction.GenerateFormatter, "S02", "selection") when before.AgentSelectionEnabled =>
+                [("S02", "model"), ("S02", "guest"), ("FINAL", "guest")],
             (OrderWorkflowAction.GenerateCalculator, "S01", "model") =>
                 [("S01", "guest"), ("S02", "model"), ("S02", "guest"), ("FINAL", "guest")],
             (OrderWorkflowAction.VerifyCalculator, "S01", "guest") =>
@@ -48,7 +52,7 @@ internal static class DevelopmentOrderAdmission
             return new(DevelopmentOrderOperationLedger.EncodeBudgetStop(stop), before.StopForBudget(jobId, limits, stop));
         }
 
-        if (soft is not null && !FailedPairImport.IsAutonomousCorrectionBudget(limits))
+        if (soft is not null && !before.AgentSelectionEnabled && !FailedPairImport.IsAutonomousCorrectionBudget(limits))
         {
             var stop = new OrderSoftStop(1, request, requiredAfter.ToArray(), soft);
             return new(DevelopmentOrderOperationLedger.EncodeSoftStop(stop), before.StopSoft(jobId, limits, stop));

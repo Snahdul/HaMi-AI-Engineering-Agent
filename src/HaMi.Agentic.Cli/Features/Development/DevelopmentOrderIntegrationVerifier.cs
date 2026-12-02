@@ -5,10 +5,16 @@ namespace HaMi.Agentic.Cli.Features.Development;
 internal sealed record OrderFormatterBudgetContinuation(DevelopmentOrderOperationLedger Resumed,
     IReadOnlyList<string> Events, IReadOnlyList<OrderRequiredOperation> RequiredAfter);
 
+// This context references the existing protected catalog and selection record.
+// It is not a second journal, a budget extension or dispatch authority.
+internal sealed record OrderFormatterSelectionContinuation(DevelopmentOrderOperationLedger Resumed,
+    DevelopmentOrderApproval Approval, OrderAgentCatalog Catalog);
+
 internal sealed record OrderPairHistory(DevelopmentOrderOperationLedger CalculatorModel,
     DevelopmentOrderOperationLedger CalculatorGuest, DevelopmentOrderOperationLedger AcceptedCalculator,
     DevelopmentOrderOperationLedger FormatterModel, DevelopmentOrderOperationLedger FormatterGuest,
-    DevelopmentOrderOperationLedger AcceptedPair, OrderFormatterBudgetContinuation? FormatterContinuation = null);
+    DevelopmentOrderOperationLedger AcceptedPair, OrderFormatterBudgetContinuation? FormatterContinuation = null,
+    OrderFormatterSelectionContinuation? SelectionContinuation = null);
 
 // Independent host observations, not generated test data or authority to
 // dispatch. Both staging views must be exclusively host controlled.
@@ -34,13 +40,20 @@ internal static class DevelopmentOrderIntegrationVerifier
             && history.AcceptedCalculator.AcceptedS01 == accepted.Predecessor,
             "ORDER_FINAL_ACCEPTANCE_HISTORY");
         var continuation = history.FormatterContinuation;
-        var admission = continuation?.Resumed ?? history.AcceptedCalculator;
-        var inputs = continuation is null
-            ? DevelopmentOrderFormatterVerifier.RequireInputs(owner, history.CalculatorModel,
-                history.CalculatorGuest, history.AcceptedCalculator, observed.Calculator, observed.Baseline, observed.CalculatorStage)
-            : DevelopmentOrderFormatterVerifier.RequireInputsAfterBudgetContinuation(owner, history.CalculatorModel,
-                history.CalculatorGuest, history.AcceptedCalculator, admission, continuation.Events, continuation.RequiredAfter,
-                observed.Calculator, observed.Baseline, observed.CalculatorStage);
+        var selection = history.SelectionContinuation;
+        OrderCheck.Require(history.AcceptedCalculator.AgentSelectionEnabled == (selection is not null)
+            && (selection is null || continuation is null), "ORDER_FINAL_SELECTION_HISTORY");
+        var admission = selection?.Resumed ?? continuation?.Resumed ?? history.AcceptedCalculator;
+        var inputs = selection is not null
+            ? DevelopmentOrderFormatterVerifier.RequireInputsAfterSelection(owner, history.CalculatorModel,
+                history.CalculatorGuest, history.AcceptedCalculator, admission, selection.Approval, selection.Catalog,
+                observed.Calculator, observed.Baseline, observed.CalculatorStage)
+            : continuation is not null
+                ? DevelopmentOrderFormatterVerifier.RequireInputsAfterBudgetContinuation(owner, history.CalculatorModel,
+                    history.CalculatorGuest, history.AcceptedCalculator, admission, continuation.Events, continuation.RequiredAfter,
+                    observed.Calculator, observed.Baseline, observed.CalculatorStage)
+                : DevelopmentOrderFormatterVerifier.RequireInputs(owner, history.CalculatorModel,
+                    history.CalculatorGuest, history.AcceptedCalculator, observed.Calculator, observed.Baseline, observed.CalculatorStage);
         var formatter = DevelopmentOrderFormatterVerifier.RequireCompletedGuest(owner, admission,
             history.FormatterModel, history.FormatterGuest, inputs, observed.Formatter);
         OrderCheck.Require(formatter == accepted.Candidate && inputs.CalculatorAcceptance == accepted.Predecessor,

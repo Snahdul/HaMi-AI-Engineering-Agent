@@ -2535,7 +2535,7 @@ internal static partial class PersistenceBridgeProbe
     }
 
     internal static DevelopmentOrderApproval FixtureApproval(int? safetyReserveSeconds = null, string? baselineHash = null,
-        string? scopeHash = null, OrderGitBaseline? gitBaseline = null)
+        string? scopeHash = null, OrderGitBaseline? gitBaseline = null, bool selectionBudget = false)
     {
         using Stream stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("HaMi.Probe.Order")
             ?? throw new InvalidOperationException("Order fixture missing.");
@@ -2560,6 +2560,11 @@ internal static partial class PersistenceBridgeProbe
         // Keep the original synthetic ledger-only fixture limits. The
         // Git-bound pair fixture needs room for real platform startup/replay.
         policyNode["defaults"]!["elapsedSeconds"] = gitBaseline is null ? 120 : PairFixtureWindowSeconds;
+        if (selectionBudget)
+        {
+            OrderCheck.Require(gitBaseline is not null, "ORDER_SELECTION_PAIR_BASELINE");
+            policyNode["version"] = 3;
+        }
         if (safetyReserveSeconds is int safetySeconds)
             policyNode["safetyReserveSeconds"] = safetySeconds;
         var policy = DevelopmentOrderBudgetPolicy.Parse(Encoding.UTF8.GetBytes(policyNode.ToJsonString()));
@@ -4766,12 +4771,15 @@ internal static partial class PersistenceBridgeProbe
         DevelopmentOrderOperationLedger? FormatterGuest = null, DevelopmentOrderOperationLedger? PairAcceptance = null,
         DevelopmentOrderOperationLedger? FinalCompletion = null, DevelopmentOrderOperationLedger? PairBudgetOrigin = null,
         string[]? PairBudgetEvents = null, DevelopmentOrderOperationLedger? OtherPairStopOrigin = null,
-        DevelopmentOrderOperationLedger? FirstFormatterInput = null, DevelopmentOrderOperationLedger? FirstFormatterModel = null);
+        DevelopmentOrderOperationLedger? FirstFormatterInput = null, DevelopmentOrderOperationLedger? FirstFormatterModel = null,
+        DevelopmentOrderOperationLedger? SelectionCalculatorAcceptance = null);
 
-    private static OrderPairHistory RequirePairHistory(BridgeState state) =>
+    private static OrderPairHistory RequirePairHistory(BridgeState state,
+        DevelopmentOrderApproval? selectionApproval = null, OrderAgentCatalog? selectionCatalog = null) =>
         new(state.CalculatorModel ?? throw new InvalidOperationException("Calculator model history missing."),
             state.CalculatorGuest ?? throw new InvalidOperationException("Calculator guest history missing."),
-            state.PairBudgetOrigin ?? state.FormatterInputState ?? throw new InvalidOperationException("Calculator acceptance history missing."),
+            state.SelectionCalculatorAcceptance ?? state.PairBudgetOrigin ?? state.FormatterInputState
+                ?? throw new InvalidOperationException("Calculator acceptance history missing."),
             state.FormatterModel ?? throw new InvalidOperationException("Formatter model history missing."),
             state.FormatterGuest ?? throw new InvalidOperationException("Formatter guest history missing."),
             state.PairAcceptance ?? (state.Stage == 13 ? state.Ledger
@@ -4779,7 +4787,11 @@ internal static partial class PersistenceBridgeProbe
             state.PairBudgetOrigin is null ? null : new OrderFormatterBudgetContinuation(
                 state.FormatterInputState ?? throw new InvalidOperationException("Resumed formatter admission missing."),
                 state.PairBudgetEvents ?? throw new InvalidOperationException("Pair budget events missing."),
-                [new("S02", "guest", 10), new("FINAL", "guest", state.Ledger.FinalReserveSeconds)]));
+                [new("S02", "guest", 10), new("FINAL", "guest", state.Ledger.FinalReserveSeconds)]),
+            !state.Ledger.AgentSelectionEnabled ? null : new OrderFormatterSelectionContinuation(
+                state.FormatterInputState ?? throw new InvalidOperationException("Selected formatter admission missing."),
+                selectionApproval ?? throw new InvalidOperationException("Selection approval missing."),
+                selectionCatalog ?? throw new InvalidOperationException("Selection catalog missing.")));
 
     private static OrderPairObservation ObservePairFixture(DevelopmentJobStateStore.Lease owner,
         DevelopmentOrderClaim claim, OrderPairHistory history, string root)
@@ -4794,7 +4806,7 @@ internal static partial class PersistenceBridgeProbe
             CalculatorRecoveryPair(root), DevelopmentOrderCalculatorVerifier.ReadStagedPair(Path.Combine(root, "formatter-stage")));
     }
 
-    private sealed class BridgeActor : ReceivePersistentActor
+    private sealed partial class BridgeActor : ReceivePersistentActor
     {
         private BridgeState state = new(0, null, new());
         private bool recovered;
@@ -4816,8 +4828,16 @@ internal static partial class PersistenceBridgeProbe
             PairAcceptanceProfile? acceptance = null, string? baselineRepository = null,
             CancellationToken cancellationToken = default, FailedPairHandover? importSource = null,
             OrderGitBaseline? importBaseline = null, bool liveImport = false, bool inspectHistoricalCorrection = false,
-            bool formatterDiagnostics = false)
+            bool formatterDiagnostics = false, DevelopmentOrderApproval? selectionApproval = null,
+            OrderAgentCatalog? selectionCatalog = null, bool statusExecution = false,
+            Func<DevelopmentJobStateStore.Lease, DevelopmentOrderOperationLedger, OrderGuestOutcome>? liveStatusObserver = null,
+            OrderStatusContinuationGrant? continuationGrant = null)
         {
+            OrderCheck.Require(continuationGrant is null || statusExecution && policy.StatusProfile, "ORDER_STATUS_CONTINUATION_MODE");
+            statusContinuationGrant = continuationGrant;
+            OrderCheck.Require(liveStatusObserver is null || statusExecution && policy.StatusProfile, "ORDER_STATUS_OBSERVER_MODE");
+            if (liveStatusObserver is not null)
+                statusObserver = liveStatusObserver;
             OrderCheck.Require(!formatterDiagnostics || importSource is not null
                 && (!liveImport || FailedPairImport.IsAutonomousLiveBinding(claim.Binding)),
                 "ORDER_FORMATTER_DIAGNOSTIC_PROFILE");
@@ -4846,6 +4866,18 @@ internal static partial class PersistenceBridgeProbe
             this.archive = archive;
             this.limits = limits;
             this.policy = policy;
+            if (selectionApproval is not null || selectionCatalog is not null)
+            {
+                OrderCheck.Require(selectionApproval is not null && selectionCatalog is not null
+                    && policy.AgentSelectionEnabled && acceptance is null && importSource is null
+                    && modelScenario == calculatorScenario && !softScenario && !liveImport
+                    && !inspectHistoricalCorrection && !formatterDiagnostics, "ORDER_SELECTION_ACTOR_PROFILE");
+                ConfigureSelectionFixture(owner, selectionApproval!, selectionCatalog!, root, calculatorScenario, statusExecution);
+                if (!calculatorScenario)
+                    return;
+            }
+            else
+                OrderCheck.Require(!policy.AgentSelectionEnabled, "ORDER_SELECTION_ACTOR_PROFILE");
             bool autonomous = FailedPairImport.IsAutonomousCorrectionBudget(limits);
             OrderCheck.Require(!autonomous || formatterDiagnostics
                 && (liveImport ? FailedPairImport.IsAutonomousLiveBinding(claim.Binding)
@@ -5230,8 +5262,19 @@ internal static partial class PersistenceBridgeProbe
             // Recovery only folds acknowledged journal events; no effects.
             Recover<string>(evt => state = Next(state, evt));
             Recover<RecoveryCompleted>(_ => recovered = true);
-            Command<ReadState>(_ => Sender.Tell(recovered ? state :
-                throw new InvalidOperationException("Recovery incomplete.")));
+            Command<ReadState>(_ =>
+            {
+                try
+                {
+                    OrderCheck.Require(recovered, "ORDER_RECOVERY_INCOMPLETE");
+                    selectionReadback?.Invoke();
+                    Sender.Tell(state);
+                }
+                catch (Exception ex) when (ex is IOException or InvalidOperationException or System.Text.Json.JsonException)
+                {
+                    Sender.Tell(new Status.Failure(ex));
+                }
+            });
             Command<Admit>(command =>
             {
                 if (!recovered || !softScenario || state.Ledger.SoftStop is not null
@@ -5263,6 +5306,7 @@ internal static partial class PersistenceBridgeProbe
 
                 try
                 {
+                    selectionReadback?.Invoke();
                     var model = state.CalculatorModel ?? throw new InvalidOperationException("Model history missing.");
                     var outcome = state.Ledger.LatestGuestOutcome ?? throw new InvalidOperationException("Guest outcome missing.");
                     var observed = ObserveCalculator(outcome);
@@ -5288,7 +5332,7 @@ internal static partial class PersistenceBridgeProbe
             {
                 try
                 {
-                    if (acceptance is not null || !recovered || !calculatorScenario || state.Stage != 8
+                    if (policy.AgentSelectionEnabled || acceptance is not null || !recovered || !calculatorScenario || state.Stage != 8
                         || DevelopmentOrderWorkflow.Select(claim, state.Ledger) != OrderWorkflowAction.AwaitBudgetExtension
                         || command.Extension != PairExtensionFixture(claim, policy, state.Ledger, command.Extension.ObservedUtcTicks))
                         throw new InvalidOperationException("Pair extension blocked.");
@@ -5324,11 +5368,17 @@ internal static partial class PersistenceBridgeProbe
                     var model = state.CalculatorModel ?? throw new InvalidOperationException("Model history missing.");
                     var guest = state.CalculatorGuest ?? throw new InvalidOperationException("Guest history missing.");
                     var outcome = guest.LatestGuestOutcome ?? throw new InvalidOperationException("Guest outcome missing.");
-                    var acceptedHistory = state.FormatterInputState ?? state.Ledger;
+                    selectionReadback?.Invoke();
+                    var acceptedHistory = state.SelectionCalculatorAcceptance ?? state.FormatterInputState ?? state.Ledger;
                     var observation = ObserveCalculator(outcome);
                     var baseline = ObserveBaseline();
                     var stagedPair = CalculatorRecoveryPair(root);
-                    if (state.PairBudgetEvents is { } budgetEvents)
+                    if (policy.AgentSelectionEnabled)
+                        _ = DevelopmentOrderFormatterVerifier.RequireInputsAfterSelection(owner, model, guest, acceptedHistory,
+                            state.Ledger, selectionApproval ?? throw new InvalidOperationException("Selection approval missing."),
+                            selectionCatalog ?? throw new InvalidOperationException("Selection catalog missing."),
+                            observation, baseline, stagedPair);
+                    else if (state.PairBudgetEvents is { } budgetEvents)
                         _ = DevelopmentOrderFormatterVerifier.RequireInputsAfterBudgetContinuation(owner, model, guest,
                             acceptedHistory, state.Ledger, budgetEvents,
                             [new("S02", "guest", 10), new("FINAL", "guest", policy.FinalVerificationSeconds)],
@@ -5358,6 +5408,7 @@ internal static partial class PersistenceBridgeProbe
                 {
                     if (!recovered || !calculatorScenario || state.Stage != 9)
                         throw new InvalidOperationException("Formatter recording blocked.");
+                    selectionReadback?.Invoke();
                     BridgeState next = Next(state, command.Event);
                     var reservation = state.Ledger.Pending ?? throw new InvalidOperationException("Formatter reservation missing.");
                     var accepted = state.Ledger.AcceptedS01 ?? throw new InvalidOperationException("Calculator acceptance missing.");
@@ -5387,6 +5438,12 @@ internal static partial class PersistenceBridgeProbe
                 var guest = state.CalculatorGuest ?? throw new InvalidOperationException("Calculator guest history missing.");
                 var accepted = state.FormatterInputState ?? throw new InvalidOperationException("Accepted input history missing.");
                 var outcome = guest.LatestGuestOutcome ?? throw new InvalidOperationException("Calculator outcome missing.");
+                if (policy.AgentSelectionEnabled)
+                    return DevelopmentOrderFormatterVerifier.RequireInputsAfterSelection(owner, model, guest,
+                        state.SelectionCalculatorAcceptance ?? throw new InvalidOperationException("Historical S01 acceptance missing."),
+                        accepted, selectionApproval ?? throw new InvalidOperationException("Selection approval missing."),
+                        selectionCatalog ?? throw new InvalidOperationException("Selection catalog missing."),
+                        ObserveCalculator(outcome), ObserveBaseline(), CalculatorRecoveryPair(root));
                 return state.PairBudgetOrigin is { } original
                     ? DevelopmentOrderFormatterVerifier.RequireInputsAfterBudgetContinuation(owner, model, guest,
                         original, accepted, state.PairBudgetEvents
@@ -5405,13 +5462,14 @@ internal static partial class PersistenceBridgeProbe
                 {
                     if (!recovered || !calculatorScenario || state.Stage is not (1 or 7 or 10 or 13))
                         throw new InvalidOperationException("Pair admission blocked.");
+                    selectionReadback?.Invoke();
                     var request = command.Request;
                     var decision = DecidePair(state, request);
                     bool admitted = decision.Ledger.Pending is not null;
                     switch (state.Stage)
                     {
                         case 1:
-                            VerifyModelAssignment(request);
+                            VerifyModelAssignment(request, state.Ledger);
                             break;
                         case 7:
                             if (request != DevelopmentOrderCalculatorVerifier.ProposeGuest(owner, state.Ledger,
@@ -5437,7 +5495,7 @@ internal static partial class PersistenceBridgeProbe
                                     inputs, request, Path.Combine(root, "formatter-verification"));
                             break;
                         case 13:
-                            var history = RequirePairHistory(state);
+                            var history = RequirePairHistory(state, selectionApproval, selectionCatalog);
                             var observations = ObservePair(history);
                             if (request != DevelopmentOrderIntegrationVerifier.ProposeGuest(owner, history, observations,
                                     request.ReservedSeconds, request.ObservedUtcTicks))
@@ -5525,7 +5583,7 @@ internal static partial class PersistenceBridgeProbe
                 {
                     if (!recovered || !calculatorScenario || state.Stage != 14)
                         throw new InvalidOperationException("Integration outcome recording blocked.");
-                    var history = RequirePairHistory(state);
+                    var history = RequirePairHistory(state, selectionApproval, selectionCatalog);
                     string evt = DevelopmentOrderOperationLedger.EncodeGuestOutcome(command.Outcome);
                     BridgeState next = Next(state, evt);
                     byte[] report = owner.RequireOrderGuestReport(command.Outcome, command.Outcome.Reservation);
@@ -5550,7 +5608,7 @@ internal static partial class PersistenceBridgeProbe
                 {
                     if (!recovered || !calculatorScenario || state.Stage != 15 || state.Ledger.AcceptedOrder is not null)
                         throw new InvalidOperationException("Terminal acceptance blocked.");
-                    var history = RequirePairHistory(state);
+                    var history = RequirePairHistory(state, selectionApproval, selectionCatalog);
                     var observations = ObservePair(history);
                     var outcome = state.Ledger.LatestGuestOutcome ?? throw new InvalidOperationException("Final outcome missing.");
                     byte[] report = owner.RequireOrderGuestReport(outcome, outcome.Reservation);
@@ -5575,6 +5633,11 @@ internal static partial class PersistenceBridgeProbe
             {
                 if (!recovered)
                     throw new InvalidOperationException("Recovery incomplete.");
+                if (policy.AgentSelectionEnabled && command.Event.StartsWith("selection-v1:", StringComparison.Ordinal))
+                {
+                    Sender.Tell(new Status.Failure(new InvalidOperationException("Use selection commands.")));
+                    return;
+                }
                 if (calculatorScenario && state.Stage >= 8)
                 {
                     Sender.Tell(new Status.Failure(new InvalidOperationException("Use formatter commands.")));
@@ -5596,6 +5659,15 @@ internal static partial class PersistenceBridgeProbe
                     return;
                 }
 
+                if (selectionReadback is not null)
+                {
+                    try { selectionReadback(); }
+                    catch (Exception ex) when (ex is IOException or InvalidOperationException or System.Text.Json.JsonException)
+                    {
+                        Sender.Tell(new Status.Failure(ex));
+                        return;
+                    }
+                }
                 BridgeState next = Next(state, command.Event);
                 // Only the live command boundary reads protected evidence.
                 // Replay remains a pure fold and the host verifies recovered
@@ -5660,9 +5732,16 @@ internal static partial class PersistenceBridgeProbe
             });
         }
 
-        private void VerifyModelAssignment(OrderOperationReservation request)
+        private void VerifyModelAssignment(OrderOperationReservation request, DevelopmentOrderOperationLedger before)
         {
-            if (acceptance is null)
+            if (policy.AgentSelectionEnabled)
+            {
+                OrderCheck.Require(request is { Step: "S01" or "S02", Kind: "model" }, "ORDER_SELECTION_PAIR_MODEL");
+                var selected = before.SelectionFor(request.Step) ?? throw new InvalidOperationException("ORDER_SELECTION_REQUIRED");
+                (request.Assignment ?? throw new InvalidOperationException("ORDER_OPERATION_ASSIGNMENT"))
+                    .RequireAssignment(selected.Decision.Assignment);
+            }
+            else if (acceptance is null)
                 VerifyModelFixtureAssignment(claim, archive, request);
             else
                 _ = acceptance.RequireAssignment(claim, request);
@@ -5675,6 +5754,8 @@ internal static partial class PersistenceBridgeProbe
 
         private BridgeState Next(BridgeState previous, string evt)
         {
+            if (selectionFold?.Invoke(previous, evt) is { } selected)
+                return selected;
             if (acceptance is not null && evt.StartsWith("budget-extension-v1:", StringComparison.Ordinal))
                 throw new InvalidOperationException("Acceptance budget extensions are forbidden.");
             if (previous.Stage == 0)
@@ -5777,7 +5858,7 @@ internal static partial class PersistenceBridgeProbe
                         ? DevelopmentOrderOperationLedger.DecodeSoftStop(evt).Request
                         : DevelopmentOrderOperationLedger.DecodeReservation(evt);
                 if (previous.Stage == 1)
-                    VerifyModelAssignment(request);
+                    VerifyModelAssignment(request, previous.Ledger);
                 var decision = DecidePair(previous, request);
                 if (decision.Event != evt)
                     throw new InvalidOperationException("Unexpected pair admission event.");
@@ -5794,6 +5875,20 @@ internal static partial class PersistenceBridgeProbe
             }
             if (calculatorScenario && previous.Stage == 8)
             {
+                if (policy.AgentSelectionEnabled)
+                {
+                    var request = evt.StartsWith("budget-stop-v1:", StringComparison.Ordinal)
+                        ? DevelopmentOrderOperationLedger.DecodeBudgetStop(evt).Request
+                        : DevelopmentOrderOperationLedger.DecodeReservation(evt);
+                    OrderCheck.Require(request is { Step: "S02", Kind: "model" }
+                        && previous.SelectionCalculatorAcceptance is not null, "ORDER_SELECTION_PAIR_S02_MODEL");
+                    VerifyModelAssignment(request, previous.Ledger);
+                    var decision = DecidePair(previous, request);
+                    OrderCheck.Require(decision.Event == evt, "ORDER_SELECTION_PAIR_S02_ADMISSION");
+                    return decision.Ledger.Pending is null
+                        ? previous with { Ledger = decision.Ledger, OtherPairStopOrigin = previous.Ledger }
+                        : previous with { Stage = 9, Ledger = decision.Ledger, FormatterInputState = previous.Ledger };
+                }
                 if (acceptance is not null)
                 {
                     var request = evt.StartsWith("budget-stop-v1:", StringComparison.Ordinal)
@@ -5801,7 +5896,7 @@ internal static partial class PersistenceBridgeProbe
                         : evt.StartsWith("soft-stop-v1:", StringComparison.Ordinal)
                             ? DevelopmentOrderOperationLedger.DecodeSoftStop(evt).Request
                             : DevelopmentOrderOperationLedger.DecodeReservation(evt);
-                    VerifyModelAssignment(request);
+                    VerifyModelAssignment(request, previous.Ledger);
                     var decision = DecidePair(previous, request);
                     OrderCheck.Require(decision.Event == evt, "ACCEPTANCE_ADMISSION_REPLAY");
                     return decision.Ledger.Pending is null
@@ -5829,7 +5924,7 @@ internal static partial class PersistenceBridgeProbe
                     var request = evt.StartsWith("budget-stop-v1:", StringComparison.Ordinal)
                         ? DevelopmentOrderOperationLedger.DecodeBudgetStop(evt).Request
                         : DevelopmentOrderOperationLedger.DecodeSoftStop(evt).Request;
-                    VerifyModelAssignment(request);
+                    VerifyModelAssignment(request, previous.Ledger);
                     var decision = DevelopmentOrderAdmission.Decide(claim, previous.Ledger, request,
                         [new("S02", "guest", 10), new("FINAL", "guest", policy.FinalVerificationSeconds)]);
                     if (decision.Event != evt || decision.Ledger.Pending is not null)
@@ -5845,7 +5940,7 @@ internal static partial class PersistenceBridgeProbe
                 var reservation = DevelopmentOrderOperationLedger.DecodeReservation(evt);
                 if (reservation is not { Step: "S02", Kind: "model" })
                     throw new InvalidOperationException("Formatter model reservation required.");
-                VerifyModelAssignment(reservation);
+                VerifyModelAssignment(reservation, previous.Ledger);
                 var effective = previous.Ledger.CurrentLimits ?? throw new InvalidOperationException("Effective budget missing.");
                 return previous with
                 {
@@ -5900,12 +5995,16 @@ internal static partial class PersistenceBridgeProbe
                     Ledger = previous.Ledger.AcceptOrder(claim, DevelopmentOrderOperationLedger.DecodeOrderAccepted(evt))
                 };
             if (calculatorScenario && previous.Stage == 6)
+            {
+                var accepted = previous.Ledger.AcceptS01(claim, DevelopmentOrderOperationLedger.DecodeS01Accepted(evt));
                 return previous with
                 {
                     Stage = 8,
                     CalculatorGuest = previous.Ledger,
-                    Ledger = previous.Ledger.AcceptS01(claim, DevelopmentOrderOperationLedger.DecodeS01Accepted(evt))
+                    Ledger = accepted,
+                    SelectionCalculatorAcceptance = policy.AgentSelectionEnabled ? accepted : null
                 };
+            }
             if (previous.Stage is 1 or 3)
             {
                 var effective = previous.Ledger.CurrentLimits ?? throw new InvalidOperationException("Effective budget missing.");
@@ -5937,7 +6036,7 @@ internal static partial class PersistenceBridgeProbe
                 if (reservation.Kind == "model")
                 {
                     if (modelScenario)
-                        VerifyModelAssignment(reservation);
+                        VerifyModelAssignment(reservation, previous.Ledger);
                     else
                         VerifyFixtureAssignment(claim, archive, reservation);
                 }

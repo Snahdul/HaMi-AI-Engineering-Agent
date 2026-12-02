@@ -7,6 +7,15 @@
     <EmbeddedResource Include="../../prompts/development/OrderS01Calculator.prompty" LogicalName="HaMi.DevelopmentOrder.S01Prompt" />
     <EmbeddedResource Include="../../prompts/development/OrderS02Formatter.prompty" LogicalName="HaMi.DevelopmentOrder.S02Prompt" />
     <EmbeddedResource Include="../../prompts/development/OrderS02FormatterCorrection.prompty" LogicalName="HaMi.DevelopmentOrder.S02CorrectionPrompt" />
+    <EmbeddedResource Include="../../prompts/development/OrderAgentSelection.prompty" LogicalName="HaMi.DevelopmentOrder.AgentSelectionPrompt" />
+    <EmbeddedResource Include="../../prompts/development/OrderStatusProjection.prompty" LogicalName="HaMi.DevelopmentOrder.StatusProjectionPrompt" />
+    <EmbeddedResource Include="../../prompts/development/OrderStatusFormatter.prompty" LogicalName="HaMi.DevelopmentOrder.StatusFormatterPrompt" />
+    <EmbeddedResource Include="../../samples/DevelopmentOrder/ExecutionStatus/Status.csproj.txt" LogicalName="HaMi.DevelopmentOrder.StatusVerifier.Status.csproj.txt" WithCulture="false" />
+    <EmbeddedResource Include="../../samples/DevelopmentOrder/ExecutionStatus/StatusFinalProgram.cs.txt" LogicalName="HaMi.DevelopmentOrder.StatusVerifier.StatusFinalProgram.cs.txt" WithCulture="false" />
+    <EmbeddedResource Include="../../samples/DevelopmentOrder/ExecutionStatus/StatusFormatterChecks.cs.txt" LogicalName="HaMi.DevelopmentOrder.StatusVerifier.StatusFormatterChecks.cs.txt" WithCulture="false" />
+    <EmbeddedResource Include="../../samples/DevelopmentOrder/ExecutionStatus/StatusFormatterProgram.cs.txt" LogicalName="HaMi.DevelopmentOrder.StatusVerifier.StatusFormatterProgram.cs.txt" WithCulture="false" />
+    <EmbeddedResource Include="../../samples/DevelopmentOrder/ExecutionStatus/StatusProjectionChecks.cs.txt" LogicalName="HaMi.DevelopmentOrder.StatusVerifier.StatusProjectionChecks.cs.txt" WithCulture="false" />
+    <EmbeddedResource Include="../../samples/DevelopmentOrder/ExecutionStatus/StatusProjectionProgram.cs.txt" LogicalName="HaMi.DevelopmentOrder.StatusVerifier.StatusProjectionProgram.cs.txt" WithCulture="false" />
   </ItemGroup>
   <ItemGroup>
     <Compile Include="../../samples/DevelopmentOrder/Verifiers/PairCalculatorVerifier.cs" Link="Features/Development/PairCalculatorVerifier.cs" />

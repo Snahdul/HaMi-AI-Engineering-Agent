@@ -18,9 +18,14 @@ internal sealed record OrderCandidateCheckpoint(
     internal int ValidateBinding(DevelopmentOrderClaim claim)
     {
         string prefix = claim.JobId + ":";
-        bool calculator = Version == 1 && Step == "S01" && SourcePath == DevelopmentAgentContract.PairFirst
+        bool status = claim.Binding.IssueNumber == OrderStatusContract.Issue;
+        if (status)
+            OrderStatusAuthority.RequireIdentity(claim.Binding);
+        string first = status ? OrderStatusContract.ProjectionPath : DevelopmentAgentContract.PairFirst;
+        string second = status ? OrderStatusContract.FormatterPath : DevelopmentAgentContract.PairSecond;
+        bool calculator = Version == 1 && Step == "S01" && SourcePath == first
             && BaselineHash == claim.Binding.CalculatorBaselineHash && InputHash == BaselineHash;
-        bool formatter = Version == 2 && Step == "S02" && SourcePath == DevelopmentAgentContract.PairSecond
+        bool formatter = Version == 2 && Step == "S02" && SourcePath == second
             && BaselineHash == claim.Binding.FormatterBaselineHash && OrderCheck.Hash(InputHash);
         OrderCheck.Require(ArchiveHash == claim.ArchiveHash && (calculator || formatter)
             && ByteCount is > 0 and <= MaxBytes && OrderCheck.Hash(ArtifactHash)

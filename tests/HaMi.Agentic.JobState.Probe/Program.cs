@@ -10,6 +10,93 @@ internal static class Program
 
     private static async Task<int> Main(string[] args)
     {
+        if (args.Length == 3 && args[0] == "execution-status-registry-check")
+            return await PersistenceBridgeProbe.VerifyStatusRegistryAsync(args[1], args[2]);
+
+        if (args.Length == 4 && args[0] == "autonomous-terminal-inspect")
+            return await PersistenceBridgeProbe.InspectCompletedAutonomousAsync(args[1], args[2], args[3]);
+
+        if (args.Length == 4 && args[0] == "execution-status-profile")
+        {
+            await PersistenceBridgeProbe.InspectStatusProfileAsync(Path.GetFullPath(args[1]), args[2], Path.GetFullPath(args[3]));
+            return 0;
+        }
+
+        if (args.Length == 2 && args[0] == "execution-status-continuation-marker")
+        {
+            OrderCheck.Require(OrderCheck.Commit(args[1]) && args[1] != OrderStatusContinuationGrant.LivePreviousHost,
+                "ORDER_STATUS_CONTINUATION_HOST");
+            // Preview only; the native host still requires an authentic owner comment.
+            var preview = OrderStatusContinuationGrant.Reviewed(args[1], new(0, 0, "", "", default, default));
+            Console.WriteLine(preview.Marker(OrderStatusContinuationGrant.LivePlan));
+            return 0;
+        }
+
+        if (args.Length == 6 && args[0] == "execution-status-start"
+            || args.Length == 7 && args[0] is "execution-status-resume" or "execution-status-continue")
+            return await PersistenceBridgeProbe.RunStatusAcceptanceAsync(args);
+
+        if (args.Length == 2 && args[0] is "execution-status-execution-self-test" or "execution-status-correction-self-test")
+        {
+            await PersistenceBridgeProbe.SelfTestStatusExecutionAsync(Path.GetFullPath(args[1]),
+                correction: args[0] == "execution-status-correction-self-test");
+            return 0;
+        }
+
+        if (args.Length == 2 && args[0] == "execution-status-verifier-self-test")
+        {
+            await OrderStatusVerifierTests.SelfTestAsync(Path.GetFullPath(args[1]));
+            return 0;
+        }
+
+        if (args.Length == 2 && args[0] == "execution-status-selection-journal-self-test")
+        {
+            await PersistenceBridgeProbe.SelfTestStatusSelectionJournalAsync(Path.GetFullPath(args[1]));
+            return 0;
+        }
+
+        if (args.Length == 2 && args[0] == "execution-status-authority-self-test")
+        {
+            await OrderStatusAuthorityTests.SelfTestAsync(Path.GetFullPath(args[1]));
+            return 0;
+        }
+
+        if (args.Length == 2 && args[0] == "execution-status-specialist-self-test")
+        {
+            await OrderStatusSpecialistTests.SelfTestAsync(Path.GetFullPath(args[1]));
+            return 0;
+        }
+
+        if (args.Length == 2 && args[0] == "execution-status-contract-self-test")
+        {
+            OrderStatusContractTests.SelfTest(Path.GetFullPath(args[1]));
+            return 0;
+        }
+
+        if (args.Length == 1 && args[0] == "agent-selection-pair-self-test")
+        {
+            await PersistenceBridgeProbe.SelfTestSelectionPairAsync();
+            return 0;
+        }
+
+        if (args.Length == 2 && args[0] == "agent-selection-journal-self-test")
+        {
+            await PersistenceBridgeProbe.SelfTestSelectionJournalAsync(Path.GetFullPath(args[1]));
+            return 0;
+        }
+
+        if (args.Length == 2 && args[0] == "agent-selection-ledger-self-test")
+        {
+            OrderSelectionLedgerTests.SelfTest(Path.GetFullPath(args[1]));
+            return 0;
+        }
+
+        if (args.Length == 2 && args[0] == "agent-selection-self-test")
+        {
+            await OrderAgentSelectionTests.SelfTestAsync(Path.GetFullPath(args[1]));
+            return 0;
+        }
+
         if (args.Length == 4 && args[0] == "pair-acceptance-74-start"
             || args.Length == 5 && args[0] == "pair-acceptance-74-resume")
             return await PairAcceptanceEntry.RunAsync(args);
@@ -294,6 +381,16 @@ internal static class Program
                 PairAcceptanceProfile.SelfTest();
                 AutonomousCorrectionBudgetProbe.Run();
                 await PersistenceBridgeProbe.SelfTestAbandonmentAsync();
+                await PersistenceBridgeProbe.SelfTestSelectionJournalAsync();
+                await PersistenceBridgeProbe.SelfTestSelectionPairAsync();
+                // The normal CI checkout is complete and starts at the repository root.
+                // Keep the status tests in the existing profile group, not a second workflow.
+                string repo = Directory.GetCurrentDirectory();
+                await OrderStatusAuthorityTests.SelfTestAsync(repo);
+                await PersistenceBridgeProbe.SelfTestStatusSelectionJournalAsync(repo);
+                await OrderStatusVerifierTests.SelfTestAsync(repo);
+                await PersistenceBridgeProbe.SelfTestStatusExecutionAsync(repo);
+                await PersistenceBridgeProbe.SelfTestStatusExecutionAsync(repo, correction: true);
             });
         }
         if (ProbeTestPlan.Includes(selected, ProbeTestPlan.Ownership))

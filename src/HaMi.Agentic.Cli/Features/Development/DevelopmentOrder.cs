@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace HaMi.Agentic.Cli.Features.Development;
 
@@ -12,7 +13,8 @@ internal sealed class DevelopmentOrder
     private const string Fence = "```hami-order-json";
     private const string SchemaResource = "HaMi.DevelopmentOrder.Schema";
     private static readonly UTF8Encoding Utf8 = new(false, true);
-    private static readonly Lazy<DevelopmentOrderSchema> Schema = new(LoadSchema);
+    private static readonly Lazy<DevelopmentOrderSchema> Schema = new(() => LoadSchema(status: false));
+    private static readonly Lazy<DevelopmentOrderSchema> StatusSchema = new(() => LoadSchema(status: true));
 
     private DevelopmentOrder(string plan, JsonElement document)
     {
@@ -26,7 +28,13 @@ internal sealed class DevelopmentOrder
     internal string Sha256 { get; }
     internal bool ImportsAcceptedCalculator => Document.TryGetProperty("acceptedPredecessor", out _);
 
-    internal static DevelopmentOrder ParseIssueBody(ReadOnlySpan<byte> body)
+    internal static DevelopmentOrder ParseIssueBody(ReadOnlySpan<byte> body) => ParseIssueBody(body, status: false);
+
+    // Deliberately separate read-only entry point. The existing approval/claim
+    // path continues to parse only Pair plans until the live host is reviewed.
+    internal static DevelopmentOrder ParseStatusIssueBody(ReadOnlySpan<byte> body) => ParseIssueBody(body, status: true);
+
+    private static DevelopmentOrder ParseIssueBody(ReadOnlySpan<byte> body, bool status)
     {
         Require(body.Length is > 0 and <= 64 * 1024, "ORDER_BODY_SIZE");
         Require(!body.StartsWith(new byte[] { 0xef, 0xbb, 0xbf }), "ORDER_BODY_BOM");
@@ -51,12 +59,15 @@ internal sealed class DevelopmentOrder
 
         using JsonDocument json = JsonDocument.Parse(plan, new JsonDocumentOptions { MaxDepth = 16 });
         ValidateJson(json.RootElement);
-        Require(Schema.Value.Validate(json.RootElement), "ORDER_SCHEMA");
-        ValidateProfile(json.RootElement);
+        Require((status ? StatusSchema.Value : Schema.Value).Validate(json.RootElement), "ORDER_SCHEMA");
+        if (status)
+            ValidateStatusProfile(json.RootElement);
+        else
+            ValidateProfile(json.RootElement);
         return new DevelopmentOrder(plan, json.RootElement.Clone());
     }
 
-    private static DevelopmentOrderSchema LoadSchema()
+    private static DevelopmentOrderSchema LoadSchema(bool status)
     {
         // The schema is compiled into the reviewed host assembly, never
         // selected by an issue or fetched from a caller-controlled URL.
@@ -64,7 +75,16 @@ internal sealed class DevelopmentOrder
             ?? throw new InvalidOperationException("ORDER_SCHEMA_MISSING");
         using var reader = new StreamReader(stream, Utf8);
         string schema = reader.ReadToEnd();
-        return DevelopmentOrderSchema.Parse(schema);
+        if (!status)
+            return DevelopmentOrderSchema.Parse(schema);
+
+        // Reuse the reviewed structural grammar without changing the historical
+        // embedded schema bytes or admitting a caller-controlled schema.
+        JsonNode node = JsonNode.Parse(schema)!;
+        JsonNode contract = node["properties"]!["contractId"]!;
+        Require(contract["const"]?.GetValue<string>() == "sandbox-pair", "ORDER_STATUS_SCHEMA_BASE");
+        contract["const"] = OrderStatusContract.Id;
+        return DevelopmentOrderSchema.Parse(node.ToJsonString());
     }
 
     private static void ValidateJson(JsonElement element)
@@ -170,12 +190,45 @@ internal sealed class DevelopmentOrder
         }
     }
 
+    private static void ValidateStatusProfile(JsonElement root)
+    {
+        Require(Number(root, "issueNumber") == OrderStatusContract.Issue
+            && Number(root, "revision") == 1 && Text(root, "title") == OrderStatusContract.Title
+            && !root.TryGetProperty("acceptedPredecessor", out _), "ORDER_STATUS_IDENTITY");
+        JsonElement[] steps = root.GetProperty("steps").EnumerateArray().ToArray();
+        RequireStep(steps[0], "S01", [], OrderStatusContract.ProjectionPath,
+            "status-projection-source", "status-projection", ["csharp", "domain-logic"]);
+        RequireStep(steps[1], "S02", ["S01"], OrderStatusContract.FormatterPath,
+            "status-formatter-source", "status-formatter", ["csharp", "observability"]);
+        RequireInputs(steps[0], [("baseline", "status-projection-baseline", null)]);
+        RequireInputs(steps[1], [("baseline", "status-formatter-baseline", null),
+            ("step", "status-projection-source", "S01")]);
+        JsonElement final = root.GetProperty("finalVerification");
+        Require(Text(final, "verifier") == "status-final", "ORDER_FINAL_VERIFIER");
+        RequireDistinct(root.GetProperty("decisions").EnumerateArray().Select(x => Text(x, "id")),
+            "ORDER_DECISION_IDS");
+        Require(steps.Append(final).SelectMany(s => s.GetProperty("criteria").EnumerateArray()
+            .Select(x => Text(x, "id"))).SequenceEqual(["C01", "C02", "C03"])
+            && steps.All(s => s.GetProperty("criteria").GetArrayLength() == 1)
+            && final.GetProperty("criteria").GetArrayLength() == 1, "ORDER_STATUS_CRITERIA");
+
+        // Explicit proposal for this one read-only profile. These are not
+        // runtime permissions or a new general budget policy.
+        Require(root.TryGetProperty("limits", out var limits)
+            && Number(limits, "modelCalls") == 4 && Number(limits, "sandboxRuns") == 3
+            && Number(limits, "elapsedSeconds") == 1800
+            && steps.All(s => s.TryGetProperty("maxModelCalls", out var models) && models.GetInt32() == 2
+                && s.TryGetProperty("maxSandboxRuns", out var guests) && guests.GetInt32() == 1)
+            && final.TryGetProperty("maxSandboxRuns", out var finalGuests) && finalGuests.GetInt32() == 1,
+            "ORDER_STATUS_BUDGET");
+    }
+
     private static void RequireStep(JsonElement step, string id, string[] dependencies,
-        string path, string output, string verifier)
+        string path, string output, string verifier, string[]? competencies = null)
     {
         Require(Text(step, "id") == id, "ORDER_STEP_ID");
         Require(Strings(step, "dependsOn").SequenceEqual(dependencies), "ORDER_DEPENDENCY");
-        Require(Strings(step, "competencies").SequenceEqual(["csharp"]), "ORDER_COMPETENCY");
+        Require(Strings(step, "competencies").SequenceEqual(competencies ?? ["csharp"]), "ORDER_COMPETENCY");
         Require(DevelopmentContract.IsAllowedSourcePath(path)
             && Strings(step, "allowedWritePaths").SequenceEqual([path]), "ORDER_SCOPE");
         Require(Strings(step, "outputs").SequenceEqual([output]), "ORDER_OUTPUT");

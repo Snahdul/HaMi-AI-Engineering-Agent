@@ -50,6 +50,32 @@ internal static class DevelopmentOrderFormatterVerifier
         return RequireInputs(owner, completedModel, completedGuest, acceptedLedger, independentlyObserved, baseline, stagedPair);
     }
 
+    // A selected S02 assignment changes the current ledger without changing
+    // the historical S01 acceptance. Reconstruct only the exact, protected
+    // selection transition; never accept an arbitrary later ledger as origin.
+    internal static OrderFormatterInputs RequireInputsAfterSelection(
+        DevelopmentJobStateStore.Lease owner, DevelopmentOrderOperationLedger completedModel,
+        DevelopmentOrderOperationLedger completedGuest, DevelopmentOrderOperationLedger acceptedLedger,
+        DevelopmentOrderOperationLedger selectedLedger, DevelopmentOrderApproval approval, OrderAgentCatalog catalog,
+        OrderGuestOutcome? independentlyObserved, OrderGitBaseline baseline, IReadOnlyDictionary<string, byte[]> stagedPair)
+    {
+        var claim = owner.CurrentOrder ?? throw new InvalidOperationException("Order claim missing.");
+        OrderCheck.Require(acceptedLedger.AgentSelectionEnabled && acceptedLedger.AcceptedS01 is not null
+            && acceptedLedger.S02Selection is null && acceptedLedger.Pending is null
+            && acceptedLedger.S01Selection is not null, "ORDER_FORMATTER_SELECTION_ORIGIN");
+        var calculatorSelection = acceptedLedger.S01Selection ?? throw new InvalidOperationException("S01 selection missing.");
+        var selection = selectedLedger.S02Selection ?? throw new InvalidOperationException("ORDER_SELECTION_REQUIRED");
+        owner.RequireOrderSelectionRecord(approval, catalog, calculatorSelection);
+        owner.RequireOrderSelectionRecord(approval, catalog, selection);
+        var limits = acceptedLedger.CurrentLimits ?? throw new InvalidOperationException("Order budget missing.");
+        var pending = selection.Reservation is { } reservation
+            ? acceptedLedger.Reserve(claim.JobId, limits, reservation) : acceptedLedger;
+        OrderCheck.Require(pending.RecordSelection(claim, approval, catalog, selection) == selectedLedger
+            && DevelopmentOrderWorkflow.Select(claim, selectedLedger) == OrderWorkflowAction.GenerateFormatter,
+            "ORDER_FORMATTER_SELECTION_HISTORY");
+        return RequireInputs(owner, completedModel, completedGuest, acceptedLedger, independentlyObserved, baseline, stagedPair);
+    }
+
     // Revalidate copies at the next operation boundary. The hash commits to
     // the complete acceptance descriptor, not just a calculator file hash.
     internal static string RequireInputHash(DevelopmentOrderClaim claim, OrderS01Accepted accepted,

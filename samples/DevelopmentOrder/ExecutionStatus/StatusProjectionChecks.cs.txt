@@ -1,0 +1,84 @@
+using HaMi.Agentic.Cli.Features.Development;
+
+namespace HaMi.Agentic.Verification;
+
+internal static class StatusProjectionChecks
+{
+    internal static void Verify()
+    {
+        Check(OrderExecutionStatus.Project(0, 0, 0, 0, 0, 1800, OrderExecutionPending.None,
+            false, false, false), 0, 0, 0, 0, 0, 1800, OrderExecutionPending.None, OrderExecutionState.Active);
+        // Historical profiles had no selector operations. These are reserved,
+        // not actual, calls; imported historical charges are not included.
+        Check(OrderExecutionStatus.Project(2, 3, 0, 0, 1440, 1800, OrderExecutionPending.None,
+            true, false, false), 0, 2, 3, 0, 1440, 360, OrderExecutionPending.None, OrderExecutionState.Completed);
+        Check(OrderExecutionStatus.Project(4, 3, 2, 0, 180, 1800, OrderExecutionPending.None,
+            true, false, false), 2, 2, 3, 0, 180, 1620, OrderExecutionPending.None, OrderExecutionState.Completed);
+        Check(OrderExecutionStatus.Project(0, 0, 0, 1, 0, 1800, OrderExecutionPending.None,
+            false, false, false), 0, 0, 0, 1, 0, 1800, OrderExecutionPending.None, OrderExecutionState.Active);
+        Check(OrderExecutionStatus.Project(2, 3, 0, 2, 600, 1800, OrderExecutionPending.None,
+            true, false, false), 0, 2, 3, 2, 600, 1200, OrderExecutionPending.None, OrderExecutionState.Completed);
+        Check(OrderExecutionStatus.Project(1, 0, 0, 0, 30, 1800, OrderExecutionPending.Selection,
+            false, false, false), 1, 0, 0, 0, 30, 1770, OrderExecutionPending.Selection, OrderExecutionState.Pending);
+        Check(OrderExecutionStatus.Project(3, 1, 1, 0, 90, 1800, OrderExecutionPending.Selection,
+            false, false, false), 2, 1, 1, 0, 90, 1710, OrderExecutionPending.Selection, OrderExecutionState.Pending);
+        Check(OrderExecutionStatus.Project(2, 0, 1, 0, 60, 1800, OrderExecutionPending.Generation,
+            false, true, true), 1, 1, 0, 0, 60, 1740, OrderExecutionPending.Generation, OrderExecutionState.Pending);
+        Check(OrderExecutionStatus.Project(2, 1, 1, 0, 120, 1800, OrderExecutionPending.Guest,
+            false, false, false), 1, 1, 1, 0, 120, 1680, OrderExecutionPending.Guest, OrderExecutionState.Pending);
+        Check(OrderExecutionStatus.Project(2, 1, 1, 0, 1800, 1800, OrderExecutionPending.None,
+            false, true, true), 1, 1, 1, 0, 1800, 0, OrderExecutionPending.None, OrderExecutionState.AwaitBudget);
+        Check(OrderExecutionStatus.Project(2, 1, 1, 0, 120, 1800, OrderExecutionPending.None,
+            false, false, true), 1, 1, 1, 0, 120, 1680, OrderExecutionPending.None, OrderExecutionState.ReviewRequired);
+        Check(OrderExecutionStatus.Project(int.MaxValue, 0, 0, 0, int.MaxValue, int.MaxValue,
+            OrderExecutionPending.Generation, false, false, false), 0, int.MaxValue, 0, 0, int.MaxValue,
+            0, OrderExecutionPending.Generation, OrderExecutionState.Pending);
+
+        Reject(() => OrderExecutionStatus.Project(-1, 0, 0, 0, 0, 1800, OrderExecutionPending.None, false, false, false));
+        Reject(() => OrderExecutionStatus.Project(0, -1, 0, 0, 0, 1800, OrderExecutionPending.None, false, false, false));
+        Reject(() => OrderExecutionStatus.Project(0, 0, -1, 0, 0, 1800, OrderExecutionPending.None, false, false, false));
+        Reject(() => OrderExecutionStatus.Project(0, 0, 0, -1, 0, 1800, OrderExecutionPending.None, false, false, false));
+        Reject(() => OrderExecutionStatus.Project(0, 0, 0, 0, -1, 1800, OrderExecutionPending.None, false, false, false));
+        Reject(() => OrderExecutionStatus.Project(0, 0, 0, 0, 0, 0, OrderExecutionPending.None, false, false, false));
+        Reject(() => OrderExecutionStatus.Project(1, 0, 0, 0, 1801, 1800, OrderExecutionPending.None, false, false, false));
+        Reject(() => OrderExecutionStatus.Project(0, 0, 1, 0, 0, 1800, OrderExecutionPending.None, false, false, false));
+        Reject(() => OrderExecutionStatus.Project(1, 0, 1, 0, 30, 1800, OrderExecutionPending.Selection, false, false, false));
+        Reject(() => OrderExecutionStatus.Project(1, 0, 1, 0, 30, 1800, OrderExecutionPending.Generation, false, false, false));
+        Reject(() => OrderExecutionStatus.Project(1, 0, 0, 0, 30, 1800, OrderExecutionPending.Guest, false, false, false));
+        Reject(() => OrderExecutionStatus.Project(2, 0, 2, 1, 60, 1800, OrderExecutionPending.None, false, false, false));
+        Reject(() => OrderExecutionStatus.Project(1, 0, 0, 2, 30, 1800, OrderExecutionPending.Selection, false, false, false));
+        Reject(() => OrderExecutionStatus.Project(0, 0, 0, 0, 0, 1800, (OrderExecutionPending)99, false, false, false));
+        Reject(() => OrderExecutionStatus.Project(1, 1, 0, 0, 60, 1800, OrderExecutionPending.Guest, true, false, false));
+        Reject(() => OrderExecutionStatus.Project(1, 1, 0, 0, 60, 1800, OrderExecutionPending.None, true, true, false));
+        Reject(() => OrderExecutionStatus.Project(1, 1, 0, 0, 60, 1800, OrderExecutionPending.None, true, false, true));
+        Reject(() => OrderExecutionStatus.Project(1, 0, 0, 0, 30, 1800, OrderExecutionPending.None, true, false, false));
+        Reject(() => OrderExecutionStatus.Project(0, 0, 0, 0, 1, 1800, OrderExecutionPending.None, false, false, false));
+        Reject(() => OrderExecutionStatus.Project(2, 1, 0, 0, 2, 1800, OrderExecutionPending.None, false, false, false));
+        Reject(() => OrderExecutionStatus.Project(int.MaxValue, 1, 0, 0, int.MaxValue, int.MaxValue,
+            OrderExecutionPending.None, false, false, false));
+    }
+
+    private static void Check(OrderExecutionStatus status, int selections, int generations, int guests, int unique,
+        int reserved, int unreserved, OrderExecutionPending pending, OrderExecutionState state)
+    {
+        if (status.SelectionReservations != selections || status.GenerationReservations != generations
+            || status.GuestReservations != guests || status.UniqueAssignments != unique
+            || status.ReservedSeconds != reserved || status.UnreservedSeconds != unreserved
+            || status.Pending != pending || status.State != state)
+            throw new InvalidOperationException("STATUS_PROJECTION_MISMATCH");
+    }
+
+    private static void Reject(Action action)
+    {
+        try
+        {
+            action();
+        }
+        catch (ArgumentException)
+        {
+            return;
+        }
+
+        throw new InvalidOperationException("STATUS_INVALID_INPUT_ACCEPTED");
+    }
+}

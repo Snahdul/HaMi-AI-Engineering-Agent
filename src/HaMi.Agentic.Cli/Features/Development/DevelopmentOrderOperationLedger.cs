@@ -84,7 +84,9 @@ internal sealed record DevelopmentOrderOperationLedger(
     OrderSoftStop? SoftStop = null, OrderS01Accepted? AcceptedS01 = null, OrderS02Accepted? AcceptedS02 = null,
     OrderAccepted? AcceptedOrder = null, OrderImportedS01? ImportedS01 = null,
     OrderImportedPairAccepted? AcceptedImportedPair = null, OrderKnownFormatterFailure? KnownFormatterFailure = null,
-    OrderFormatterAttempt? FirstFormatterAttempt = null, OrderKnownFormatterFailure? CorrectionFailure = null)
+    OrderFormatterAttempt? FirstFormatterAttempt = null, OrderKnownFormatterFailure? CorrectionFailure = null,
+    bool AgentSelectionEnabled = false, OrderSelectionRecord? S01Selection = null, OrderSelectionRecord? S02Selection = null,
+    OrderStatusContinuation? StatusContinuation = null)
 {
     internal int Models => S01Models + S02Models;
     internal int Guests => S01Guests + S02Guests + FinalGuests;
@@ -108,7 +110,8 @@ internal sealed record DevelopmentOrderOperationLedger(
             CurrentLimits = limits,
             ArchiveHash = archiveHash,
             PolicyHash = policy.Sha256,
-            FinalReserveSeconds = policy.FinalVerificationSeconds
+            FinalReserveSeconds = policy.FinalVerificationSeconds,
+            AgentSelectionEnabled = policy.AgentSelectionEnabled
         };
     }
 
@@ -143,7 +146,11 @@ internal sealed record DevelopmentOrderOperationLedger(
     {
         RequireObservation(now);
         OrderCheck.Require(limits == CurrentLimits, "ORDER_BUDGET_REVISION");
-        long end = checked(StartedUtcTicks + (long)limits.Seconds * TimeSpan.TicksPerSecond);
+        // The approved continuation opens a fresh bounded window for the
+        // remaining reservation budget. Never reset the historical start or charge.
+        long end = StatusContinuation is { } continuation
+            ? checked(continuation.ObservedUtcTicks + (long)(limits.Seconds - OrderStatusContinuation.PreviousCharge) * TimeSpan.TicksPerSecond)
+            : checked(StartedUtcTicks + (long)limits.Seconds * TimeSpan.TicksPerSecond);
         return TimeSpan.FromTicks(Math.Max(0, end - now));
     }
 
@@ -193,13 +200,24 @@ internal sealed record DevelopmentOrderOperationLedger(
             && reservation.OperationId == OperationId(jobId, checked(Sequence + 1))
             && reservation.ReservedSeconds > 0, "ORDER_OPERATION_ID");
         OrderCheck.Require((reservation.Step, reservation.Kind) is
-            ("S01" or "S02", "model" or "guest") or ("FINAL", "guest"), "ORDER_OPERATION_KIND");
+            ("S01" or "S02", "model" or "guest" or "selection") or ("FINAL", "guest"), "ORDER_OPERATION_KIND");
+        OrderCheck.Require(reservation.Kind != "selection" || AgentSelectionEnabled, "ORDER_SELECTION_DISABLED");
         OrderCheck.Require(AcceptedS01 is null || reservation.Step != "S01", "ORDER_S01_ALREADY_ACCEPTED");
         OrderCheck.Require(AcceptedS02 is null || reservation.Step == "FINAL", "ORDER_S02_ALREADY_ACCEPTED");
-        if (reservation.Kind == "model")
+        if (reservation.Kind == "selection")
+        {
+            RequireSelectionStage(reservation.Step, charged: false);
+            OrderCheck.Require(reservation.Assignment is null && OrderCheck.Hash(reservation.SnapshotHash),
+                "ORDER_SELECTION_RESERVATION");
+        }
+        else if (reservation.Kind == "model")
         {
             OrderCheck.Require(reservation.SnapshotHash is null, "ORDER_MODEL_SNAPSHOT");
-            (reservation.Assignment ?? throw new InvalidOperationException("ORDER_OPERATION_ASSIGNMENT")).Validate();
+            var assignment = reservation.Assignment ?? throw new InvalidOperationException("ORDER_OPERATION_ASSIGNMENT");
+            assignment.Validate();
+            if (AgentSelectionEnabled)
+                assignment.RequireAssignment((SelectionFor(reservation.Step)
+                    ?? throw new InvalidOperationException("ORDER_SELECTION_REQUIRED")).Decision.Assignment);
         }
         else
             _ = DevelopmentOrderGuestReconciliation.RunId(reservation);
@@ -214,6 +232,8 @@ internal sealed record DevelopmentOrderOperationLedger(
             return "time";
         bool fits = (reservation.Step, reservation.Kind) switch
         {
+            ("S01", "selection") => S01Models + 2 <= limits.S01Models && Models + 2 <= limits.Models,
+            ("S02", "selection") => S02Models + 2 <= limits.S02Models && Models + 2 <= limits.Models,
             ("S01", "model") => S01Models < limits.S01Models && Models < limits.Models,
             ("S02", "model") => S02Models < limits.S02Models && Models < limits.Models,
             ("S01", "guest") => S01Guests < limits.S01Guests && Guests < limits.Guests - (limits.FinalGuests - FinalGuests),
@@ -282,6 +302,54 @@ internal sealed record DevelopmentOrderOperationLedger(
         OrderCheck.Require(eligible, "ORDER_AUTONOMOUS_RESERVATION_STAGE");
     }
 
+    internal OrderSelectionRecord? SelectionFor(string step) => step switch
+    {
+        "S01" => S01Selection,
+        "S02" => S02Selection,
+        _ => throw new InvalidOperationException("ORDER_SELECTION_STEP")
+    };
+
+    private void RequireSelectionStage(string step, bool charged)
+    {
+        int models = charged ? 1 : 0;
+        OrderCheck.Require(AgentSelectionEnabled && ImportedS01 is null && AcceptedOrder is null
+            && BudgetStop is null && SoftStop is null && FinalGuests == 0
+            && SelectionFor(step) is null && (step == "S01" && AcceptedS01 is null && AcceptedS02 is null
+                && S01Models == models && S01Guests == 0 && S02Models == 0 && S02Guests == 0
+                || step == "S02" && AcceptedS01 is not null && S01Selection is not null && AcceptedS02 is null
+                && S02Models == models && S02Guests == 0), "ORDER_SELECTION_STAGE");
+    }
+
+    // Fold only a validated host-observed decision. The actor must independently
+    // obtain/verify protected receipt bytes and the exact archived catalog before
+    // append/replay; this pure method performs no model or storage operation.
+    internal DevelopmentOrderOperationLedger RecordSelection(DevelopmentOrderClaim claim,
+        DevelopmentOrderApproval approval, OrderAgentCatalog catalog, OrderSelectionRecord recorded)
+    {
+        OrderCheck.Require(ArchiveHash == claim.ArchiveHash && PolicyHash == claim.Binding.PolicyHash
+            && (CurrentLimits == approval.EffectiveLimits || approval.BudgetPolicy.StatusProfile
+                && StatusContinuation is not null && CurrentLimits == OrderStatusContinuationGrant.Limits)
+            && Pending == recorded.Reservation
+            && (Pending is null || Pending.OperationId == OperationId(claim.JobId, Sequence)),
+            "ORDER_SELECTION_LEDGER_BINDING");
+        recorded.Validate(claim, approval, catalog);
+        OrderCheck.Require(recorded.Intent.StepId != "S02" || S01Selection?.Intent.CatalogHash == catalog.Sha256,
+            "ORDER_SELECTION_CATALOG_CHANGED");
+        RequireSelectionStage(recorded.Intent.StepId, recorded.Reservation is not null);
+        RequireObservation(recorded.ObservedUtcTicks);
+        var next = recorded.Reservation is { } reserved
+            ? Settle(new(2, reserved.OperationId, recorded.Digest(), "succeeded", recorded.ObservedUtcTicks))
+            : this with { LastUtcTicks = recorded.ObservedUtcTicks };
+        return recorded.Intent.StepId == "S01"
+            ? next with { S01Selection = recorded } : next with { S02Selection = recorded };
+    }
+
+    internal static string EncodeSelection(OrderSelectionRecord recorded) =>
+        "selection-v1:" + Encoding.UTF8.GetString(OrderStorageJson.Encode(recorded, EventMaxBytes));
+
+    internal static OrderSelectionRecord DecodeSelection(string evt) =>
+        OrderStorageJson.Decode<OrderSelectionRecord>(EventBytes(evt, "selection-v1:"), EventMaxBytes);
+
     internal DevelopmentOrderOperationLedger Reserve(string jobId, OrderOperationLimits limits,
         OrderOperationReservation reservation)
     {
@@ -290,9 +358,9 @@ internal sealed record DevelopmentOrderOperationLedger(
         OrderCheck.Require(BudgetDenial(jobId, limits, reservation) is null, "ORDER_OPERATION_BUDGET");
         var charged = (reservation.Step, reservation.Kind) switch
         {
-            ("S01", "model") => this with { S01Models = S01Models + 1 },
+            ("S01", "model" or "selection") => this with { S01Models = S01Models + 1 },
             ("S01", "guest") => this with { S01Guests = S01Guests + 1 },
-            ("S02", "model") => this with { S02Models = S02Models + 1 },
+            ("S02", "model" or "selection") => this with { S02Models = S02Models + 1 },
             ("S02", "guest") => this with { S02Guests = S02Guests + 1 },
             ("FINAL", "guest") => this with { FinalGuests = FinalGuests + 1 },
             _ => throw new InvalidOperationException("ORDER_OPERATION_KIND")
@@ -344,10 +412,11 @@ internal sealed record DevelopmentOrderOperationLedger(
         foreach (var item in plan)
         {
             OrderCheck.Require(item is not null, "ORDER_SOFT_STOP_PLAN");
+            OrderCheck.Require(item!.Kind != "selection" || AgentSelectionEnabled, "ORDER_SELECTION_DISABLED");
             int rank = (item!.Step, item.Kind) switch
             {
-                ("S01", "model" or "guest") => 0,
-                ("S02", "model" or "guest") => 1,
+                ("S01", "model" or "guest" or "selection") => 0,
+                ("S02", "model" or "guest" or "selection") => 1,
                 ("FINAL", "guest") => 2,
                 _ => -1
             };
@@ -363,12 +432,12 @@ internal sealed record DevelopmentOrderOperationLedger(
             || seconds * TimeSpan.TicksPerSecond > remaining.Ticks)
             return "time";
         int Count(string step, string kind) => plan.Count(x => x.Step == step && x.Kind == kind);
-        if (S01Models + Count("S01", "model") > limits.S01Models
-            || S02Models + Count("S02", "model") > limits.S02Models
+        if (S01Models + Count("S01", "model") + Count("S01", "selection") > limits.S01Models
+            || S02Models + Count("S02", "model") + Count("S02", "selection") > limits.S02Models
             || S01Guests + Count("S01", "guest") > limits.S01Guests
             || S02Guests + Count("S02", "guest") > limits.S02Guests
             || FinalGuests + Count("FINAL", "guest") > limits.FinalGuests
-            || Models + plan.Count(x => x.Kind == "model") > limits.Models
+            || Models + plan.Count(x => x.Kind is "model" or "selection") > limits.Models
             || Guests + plan.Count(x => x.Kind == "guest") > limits.Guests)
             return "count";
         return null;
@@ -384,7 +453,7 @@ internal sealed record DevelopmentOrderOperationLedger(
         // The new profile can persist useful partial work. Reserve still
         // enforces the current budget, FINAL reserve and all hard boundaries.
         // Older profiles retain their mandatory full-work admission rule.
-        OrderCheck.Require(FailedPairImport.IsAutonomousCorrectionBudget(limits) || forecast is null,
+        OrderCheck.Require(AgentSelectionEnabled || FailedPairImport.IsAutonomousCorrectionBudget(limits) || forecast is null,
             "ORDER_SOFT_STOP_REQUIRED_WORK");
         return Reserve(jobId, limits, request);
     }
@@ -421,6 +490,7 @@ internal sealed record DevelopmentOrderOperationLedger(
     {
         OrderCheck.Require(AcceptedOrder is null, "ORDER_ALREADY_ACCEPTED");
         OrderCheck.Require(ImportedS01 is null, "ORDER_IMPORTED_BUDGET_EXTENSION_FORBIDDEN");
+        OrderCheck.Require(!AgentSelectionEnabled, "ORDER_SELECTION_EXTENSION_NOT_ENABLED");
         var requestAtStop = BudgetStop?.Request ?? SoftStop?.Request
             ?? throw new InvalidOperationException("ORDER_BUDGET_NOT_STOPPED");
         var old = CurrentLimits ?? throw new InvalidOperationException("ORDER_BUDGET_REVISION");
@@ -508,6 +578,40 @@ internal sealed record DevelopmentOrderOperationLedger(
         return Settle(new(2, reservation.OperationId, evidenceHash, "succeeded", outcome.ObservedUtcTicks))
             with
         { LatestGuestOutcome = outcome };
+    }
+
+    internal DevelopmentOrderOperationLedger ResumeStatusProjection(DevelopmentOrderClaim claim,
+        DevelopmentOrderApproval approval, OrderStatusContinuation continuation)
+    {
+        var selected = S01Selection ?? throw new InvalidOperationException("ORDER_STATUS_CONTINUATION_SELECTION");
+        continuation.Grant.Require(claim, approval, selected.Decision.Assignment.Agent);
+        var failure = continuation.Failure;
+        OrderCheck.Require(continuation.Version == 1 && StatusContinuation is null && AgentSelectionEnabled
+            && ArchiveHash == claim.ArchiveHash && PolicyHash == claim.Binding.PolicyHash
+            && CurrentLimits == OrderStatusAuthority.Limits && BudgetRevision == 0
+            && Sequence == 3 && S01Models == 2 && S01Guests == 1 && Models == 2 && Guests == 1
+            && ReservedSeconds == OrderStatusContinuation.PreviousCharge && Pending == failure.Reservation
+            && Pending is { Step: "S01", Kind: "guest", ReservedSeconds: 420 }
+            && failure.Kind == GuestFailureKind.ExecutionNonzero && failure.ArchiveHash == ArchiveHash
+            && failure.ReportHash == continuation.Grant.ReportHash && failure.ObservedUtcTicks >= LastUtcTicks
+            && continuation.Candidate == LatestCandidate && continuation.Candidate.ArtifactHash == continuation.Grant.CandidateHash
+            && continuation.Candidate.ValidateBinding(claim) == 2
+            && continuation.Model == LatestModelReservation && continuation.Completion == LatestModelCompletion
+            && continuation.Completion.Outcome == "succeeded" && LastOutcome == "succeeded"
+            && AcceptedS01 is null && AcceptedS02 is null && AcceptedOrder is null && LatestGuestOutcome is null
+            && BudgetStop is null && SoftStop is null && continuation.ObservedUtcTicks >= failure.ObservedUtcTicks
+            && continuation.ObservedUtcTicks >= continuation.Grant.Comment.CreatedAt.UtcTicks
+            && continuation.ObservedUtcTicks <= DateTime.MaxValue.Ticks - (long)OrderStatusContinuationGrant.Limits.Seconds * TimeSpan.TicksPerSecond,
+            "ORDER_STATUS_CONTINUATION_STATE");
+        var settled = Settle(new(2, failure.Reservation.OperationId,
+            DevelopmentJobState.Hash(Encoding.UTF8.GetBytes(continuation.Encode())), "failed", failure.ObservedUtcTicks));
+        return settled with
+        {
+            StatusContinuation = continuation,
+            BudgetRevision = 1,
+            CurrentLimits = OrderStatusContinuationGrant.Limits,
+            LastUtcTicks = continuation.ObservedUtcTicks
+        };
     }
 
     // Bounded imported-S01 path only. The host checks protected receipt,
