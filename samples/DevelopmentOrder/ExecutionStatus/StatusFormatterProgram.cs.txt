@@ -1,0 +1,4 @@
+using HaMi.Agentic.Verification;
+
+StatusFormatterChecks.Verify();
+Console.WriteLine("HaMi execution status formatter passed");

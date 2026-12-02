@@ -59,6 +59,14 @@ internal static class DevelopmentOrderWorkflow
         if (ledger.BudgetStop is not null || ledger.SoftStop is not null)
             return OrderWorkflowAction.AwaitBudgetExtension;
 
+        if (ledger.StatusContinuation is { } continuation && ledger.Sequence == 3)
+        {
+            OrderCheck.Require(ledger.LastOutcome == "failed" && ledger.AcceptedS01 is null
+                && ledger.LatestCandidate == continuation.Candidate && ledger.CurrentLimits == OrderStatusContinuationGrant.Limits,
+                "ORDER_STATUS_CONTINUATION_WORKFLOW");
+            return OrderWorkflowAction.GenerateCalculator;
+        }
+
         if (ledger.Sequence == 0)
         {
             OrderCheck.Require(calculator is null && pair is null && terminal is null
@@ -66,6 +74,22 @@ internal static class DevelopmentOrderWorkflow
                 && ledger.LatestModelReservation is null && ledger.LatestModelCompletion is null
                 && ledger.LastOutcome is null, "ORDER_WORKFLOW_INITIAL");
             return OrderWorkflowAction.GenerateCalculator;
+        }
+
+        // A paid selector decision consumes a model operation but does not
+        // generate source. Its replay leads to the original generation obligation.
+        if (ledger.AgentSelectionEnabled)
+        {
+            var selection = new[] { ledger.S01Selection, ledger.S02Selection }
+                .SingleOrDefault(s => s?.Reservation?.OperationId == id);
+            if (selection is not null)
+            {
+                OrderCheck.Require(ledger.LastOutcome == "succeeded" && ledger.LastEvidenceHash == selection.Digest()
+                    && (selection.Intent.StepId == "S01" && calculator is null && pair is null
+                        || selection.Intent.StepId == "S02" && calculator is not null && pair is null),
+                    "ORDER_WORKFLOW_SELECTION_HISTORY");
+                return selection.Intent.StepId == "S01" ? OrderWorkflowAction.GenerateCalculator : OrderWorkflowAction.GenerateFormatter;
+            }
         }
 
         if (ledger.LatestGuestOutcome is { } guest && guest.Reservation.OperationId == id)

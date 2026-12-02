@@ -119,7 +119,9 @@ def self_test():
 # The matrix is deliberately small: shared/production/security paths, additions,
 # deletions, renames and unreviewed changes are full until reviewed explicitly.
 PROBE_GROUPS = (
-    "profile-contract", "budget-rules", "profile-abandonment", "ownership",
+    "profile-contract", "budget-rules", "profile-abandonment",
+    "selection-journal", "selection-pair", "status-authority", "status-journal",
+    "status-verifier", "status-execution", "status-correction", "ownership",
     "model-dispatch", "guest-capture",
     "journal-core", "journal-model", "journal-formatter", "journal-final",
     "journal-admission", "journal-efficiency",
@@ -227,7 +229,8 @@ def shadow_self_test():
     plan = shadow_plan([("M", path)], matrix)
     require(plan["profile"] == "groups")
     require(plan["groups"] == [g for g in PROBE_GROUPS if g.startswith("journal-")])
-    require(len(plan["omittedGroups"]) == 6 and "existing-ci-gates" in plan["mandatory"])
+    require(len(plan["omittedGroups"]) == len(PROBE_GROUPS) - len(plan["groups"])
+            and "existing-ci-gates" in plan["mandatory"])
     budget_path = "tests/HaMi.Agentic.JobState.Probe/AutonomousCorrectionBudgetProbe.cs"
     admission_path = "tests/HaMi.Agentic.JobState.Probe/AutonomousCorrectionAdmissionProbe.cs"
     budget = shadow_plan([("M", budget_path), ("M", admission_path)], matrix)
@@ -245,6 +248,9 @@ def shadow_self_test():
         require_full([("M", budget_path)], broken)
         require(shadow_plan([("M", budget_path)], broken)["platformCandidates"]
                 == {"linux": list(PROBE_GROUPS), "windows": list(PROBE_GROUPS)})
+    for group in ("selection-journal", "selection-pair", "status-authority", "status-journal",
+                  "status-verifier", "status-execution", "status-correction"):
+        require(matrix["groupDimensions"][group]["platform"] == "linux-windows")
     missing = copy.deepcopy(matrix)
     del missing["groupDimensions"]["budget-rules"]
     require_full([("M", budget_path)], missing)

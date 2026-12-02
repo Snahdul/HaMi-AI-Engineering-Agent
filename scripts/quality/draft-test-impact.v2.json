@@ -4,6 +4,13 @@
     "profile-contract",
     "budget-rules",
     "profile-abandonment",
+    "selection-journal",
+    "selection-pair",
+    "status-authority",
+    "status-journal",
+    "status-verifier",
+    "status-execution",
+    "status-correction",
     "ownership",
     "model-dispatch",
     "guest-capture",
@@ -58,6 +65,120 @@
         "abandonment",
         "registry",
         "protected-storage"
+      ]
+    },
+    "selection-journal": {
+      "responsibilities": [
+        "developer",
+        "execution-platform"
+      ],
+      "testKinds": [
+        "integration"
+      ],
+      "platform": "linux-windows",
+      "concerns": [
+        "selection",
+        "persistence",
+        "recovery",
+        "protected-storage"
+      ]
+    },
+    "selection-pair": {
+      "responsibilities": [
+        "developer",
+        "execution-platform"
+      ],
+      "testKinds": [
+        "integration"
+      ],
+      "platform": "linux-windows",
+      "concerns": [
+        "selection",
+        "pair-verification",
+        "git-fixture",
+        "persistence"
+      ]
+    },
+    "status-authority": {
+      "responsibilities": [
+        "developer",
+        "execution-platform"
+      ],
+      "testKinds": [
+        "integration"
+      ],
+      "platform": "linux-windows",
+      "concerns": [
+        "approval-binding",
+        "git-baseline",
+        "catalog",
+        "policy",
+        "verifier"
+      ]
+    },
+    "status-journal": {
+      "responsibilities": [
+        "developer",
+        "execution-platform"
+      ],
+      "testKinds": [
+        "integration"
+      ],
+      "platform": "linux-windows",
+      "concerns": [
+        "selection",
+        "persistence",
+        "status",
+        "recovery"
+      ]
+    },
+    "status-verifier": {
+      "responsibilities": [
+        "developer",
+        "execution-platform"
+      ],
+      "testKinds": [
+        "integration"
+      ],
+      "platform": "linux-windows",
+      "concerns": [
+        "status",
+        "verifier",
+        "protected-evidence",
+        "filesystem"
+      ]
+    },
+    "status-execution": {
+      "responsibilities": [
+        "developer",
+        "execution-platform"
+      ],
+      "testKinds": [
+        "integration"
+      ],
+      "platform": "linux-windows",
+      "concerns": [
+        "status",
+        "orchestration",
+        "verification",
+        "persistence"
+      ]
+    },
+    "status-correction": {
+      "responsibilities": [
+        "developer",
+        "execution-platform"
+      ],
+      "testKinds": [
+        "integration"
+      ],
+      "platform": "linux-windows",
+      "concerns": [
+        "status",
+        "correction",
+        "orchestration",
+        "verification",
+        "persistence"
       ]
     },
     "ownership": {
