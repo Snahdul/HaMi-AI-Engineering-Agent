@@ -1,9 +1,12 @@
 """Conservative incremental Draft Linux test selection; never a merge gate."""
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import re
 import subprocess
 import sys
+from threading import Lock
+from time import monotonic
 from pathlib import Path
 
 FULL = "full"
@@ -877,10 +880,36 @@ def probe_group_output(group, output):
             < lines.index(group_passes[0]) < lines.index(passes[0]))
 
 
-def run_probe_groups(groups):
-    # Explicit offline operator execution only. This command neither consumes
-    # a shadow plan as authority nor emits a required check or CI skip signal.
+# These two groups use distinct GUID-scoped probe roots, repositories,
+# journals and child processes. Keep the timing experiment and all other
+# groups exclusive. Do not introduce concurrent operations within a scenario.
+PARALLEL_RECOVERY = ("journal-final", "journal-admission")
+
+
+def execute_probe_groups(groups, run_group, parallel_recovery=False):
     if not valid_probe_groups(groups):
+        return False
+    ordered = [group for group in PROBE_GROUPS if group in groups]
+    pair = parallel_recovery and all(group in ordered for group in PARALLEL_RECOVERY)
+    for group in ordered:
+        if pair and group == PARALLEL_RECOVERY[0]:
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                futures = [executor.submit(run_group, member) for member in PARALLEL_RECOVERY]
+                # Wait for both controlled probes, including their cleanup.
+                # A failure cannot publish a successful aggregate marker.
+                results = [future.result() for future in futures]
+            if not all(results):
+                return False
+        elif pair and group == PARALLEL_RECOVERY[1]:
+            continue
+        elif not run_group(group):
+            return False
+    return True
+
+
+def run_probe_groups(groups, parallel_recovery=False, full_inventory=False):
+    # Explicit offline execution only; no shadow plan or skip authorization.
+    if not valid_probe_groups(groups) or (full_inventory and tuple(groups) != PROBE_GROUPS):
         return 2
     project = "tests/HaMi.Agentic.JobState.Probe/HaMi.Agentic.JobState.Probe.csproj"
     command = ["dotnet", "run", "--project", project, "--configuration", "Release", "--no-build", "--"]
@@ -890,23 +919,98 @@ def run_probe_groups(groups):
         if inventory.stdout.splitlines() != list(PROBE_GROUPS):
             print("Probe inventory mismatch.", file=sys.stderr)
             return 1
-        for group in PROBE_GROUPS:
-            if group not in groups:
-                continue
+
+        output_lock = Lock()
+        started = monotonic()
+
+        def run_group(group):
             result = subprocess.run(command + ["--group", group], check=False,
                                     stdout=subprocess.PIPE, text=True, errors="replace")
-            print(result.stdout, end="", flush=True)
-            if result.returncode != 0 or not probe_group_output(group, result.stdout):
-                print("Probe group failed or incomplete: " + group, file=sys.stderr)
-                return 1
-        print("PROBE_SELECTION_PASS: " + ",".join(g for g in PROBE_GROUPS if g in groups))
+            # Keep each captured group log contiguous, even for the paired workers.
+            with output_lock:
+                print(result.stdout, end="", flush=True)
+                if result.returncode != 0 or not probe_group_output(group, result.stdout):
+                    print("Probe group failed or incomplete: " + group, file=sys.stderr)
+                    return False
+            return True
+
+        if not execute_probe_groups(groups, run_group, parallel_recovery):
+            return 1
+        marker = "PROBE_ALL_GROUPS_PASS: " if full_inventory else "PROBE_SELECTION_PASS: "
+        print(marker + ",".join(g for g in PROBE_GROUPS if g in groups))
+        if parallel_recovery:
+            print("PROBE_PARALLEL_WALL_MS=" + str(round((monotonic() - started) * 1000)))
         return 0
     except (OSError, subprocess.SubprocessError):
         print("Probe execution unavailable.", file=sys.stderr)
         return 1
 
 
+def parallel_recovery_self_test():
+    from threading import Barrier
+
+    barrier = Barrier(2, timeout=5)
+    lock = Lock()
+    calls = []
+    completed = set()
+
+    def require(condition):
+        if not condition:
+            raise AssertionError("Parallel recovery scheduler regression")
+
+    def run(group):
+        with lock:
+            require(group not in calls)
+            calls.append(group)
+            if group == "journal-efficiency":
+                require(set(PARALLEL_RECOVERY) <= completed)
+        if group in PARALLEL_RECOVERY:
+            barrier.wait()
+        with lock:
+            completed.add(group)
+        return True
+
+    require(execute_probe_groups(list(PROBE_GROUPS), run, parallel_recovery=True))
+    require(len(calls) == len(PROBE_GROUPS) and completed == set(PROBE_GROUPS))
+    require(calls[-1] == "journal-efficiency")
+
+    sequential = []
+    require(execute_probe_groups(list(PARALLEL_RECOVERY),
+                                 lambda group: sequential.append(group) or True))
+    require(sequential == list(PARALLEL_RECOVERY))
+    single = []
+    require(execute_probe_groups([PARALLEL_RECOVERY[1]],
+                                 lambda group: single.append(group) or True, parallel_recovery=True))
+    require(single == [PARALLEL_RECOVERY[1]])
+
+    calls = []
+    barrier.reset()
+
+    def fail(group):
+        if group in PARALLEL_RECOVERY:
+            barrier.wait()
+        with lock:
+            calls.append(group)
+        return group != PARALLEL_RECOVERY[0]
+
+    require(not execute_probe_groups([*PARALLEL_RECOVERY, "journal-efficiency"],
+                                     fail, parallel_recovery=True))
+    require(set(calls) == set(PARALLEL_RECOVERY))
+    require(not execute_probe_groups(["unknown"], fail, parallel_recovery=True))
+    require(not execute_probe_groups([PARALLEL_RECOVERY[0]] * 2, fail, parallel_recovery=True))
+    print("PASS: parallel recovery pair, exact complete inventory, exclusive timing and failure propagation.")
+
+
 def main():
+    if sys.argv[1:] == ["--parallel-recovery-self-test"]:
+        parallel_recovery_self_test()
+        return
+    if sys.argv[1:] == ["--run-parallel-recovery-pair"]:
+        sys.exit(run_probe_groups(list(PARALLEL_RECOVERY), parallel_recovery=True))
+    if sys.argv[1:] == ["--run-windows-full-probe"]:
+        if os.name != "nt":
+            sys.exit(2)
+        sys.exit(run_probe_groups(list(PROBE_GROUPS), parallel_recovery=True, full_inventory=True))
     if len(sys.argv) >= 2 and sys.argv[1] == "--run-probe-groups":
         sys.exit(run_probe_groups(sys.argv[2:]))
     if len(sys.argv) == 3 and sys.argv[1] == "--observe-shadow":
