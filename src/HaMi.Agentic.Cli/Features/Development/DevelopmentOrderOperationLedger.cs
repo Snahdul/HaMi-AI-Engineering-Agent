@@ -605,8 +605,13 @@ internal sealed record DevelopmentOrderOperationLedger(
             "ORDER_STATUS_CONTINUATION_STATE");
         var settled = Settle(new(2, failure.Reservation.OperationId,
             DevelopmentJobState.Hash(Encoding.UTF8.GetBytes(continuation.Encode())), "failed", failure.ObservedUtcTicks));
-        return settled with { StatusContinuation = continuation, BudgetRevision = 1,
-            CurrentLimits = OrderStatusContinuationGrant.Limits, LastUtcTicks = continuation.ObservedUtcTicks };
+        return settled with
+        {
+            StatusContinuation = continuation,
+            BudgetRevision = 1,
+            CurrentLimits = OrderStatusContinuationGrant.Limits,
+            LastUtcTicks = continuation.ObservedUtcTicks
+        };
     }
 
     // Bounded imported-S01 path only. The host checks protected receipt,
