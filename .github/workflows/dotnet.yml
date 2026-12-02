@@ -44,14 +44,16 @@ jobs:
       - name: Select incremental Draft Linux tests
         id: test-scope
         if: github.event_name == 'pull_request' && github.event.pull_request.draft == true && github.event.action == 'synchronize' && !contains(github.event.pull_request.labels.*.name, 'ci:full')
-        # Diagnostic only. Always publish full before any observation.
+        # Full by default; the reviewed base observer alone can propose groups
+        # after a separately approved activation.
         shell: bash
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
           echo "profile=full" >> "$GITHUB_OUTPUT"
-          echo 'Draft test profile: full (shadow, no skip authorization)'
+          echo "groups=" >> "$GITHUB_OUTPUT"
+          echo "environment=" >> "$GITHUB_OUTPUT"
           if [[ ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ || ! "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]; then
             echo 'HAMI_SHADOW_FALLBACK=missing-identity'
             exit 0
@@ -78,9 +80,23 @@ jobs:
               exit 0
             fi
           done
-          if ! timeout 90s python3 -I "$shadow_dir/observe-draft-shadow.py"; then
+          if ! selection=$(timeout 90s python3 -I "$shadow_dir/observe-draft-shadow.py" --ci-groups); then
             echo 'HAMI_SHADOW_FALLBACK=observer-process-unavailable'
+            exit 0
           fi
+          if [[ -z "$selection" ]]; then
+            echo 'Draft test profile: full'
+            exit 0
+          fi
+          if [[ ! "$selection" =~ ^[a-f0-9]{64}:[a-z][a-z0-9-]*(,[a-z][a-z0-9-]*)*$ ]]; then
+            echo 'HAMI_SHADOW_FALLBACK=invalid-group-output'
+            exit 0
+          fi
+          groups="${selection#*:}"
+          echo "environment=${selection%%:*}" >> "$GITHUB_OUTPUT"
+          echo "groups=$groups" >> "$GITHUB_OUTPUT"
+          echo "profile=groups" >> "$GITHUB_OUTPUT"
+          echo "Draft test profile: groups ($groups)"
 
       - name: Test conservative draft test selection
         run: |
@@ -88,6 +104,7 @@ jobs:
           python3 scripts/quality/select-draft-tests.py --self-test
           python3 scripts/quality/select-draft-tests.py --shadow-self-test
           python3 scripts/quality/select-draft-tests.py --cumulative-self-test
+          python3 scripts/quality/select-draft-tests.py --parallel-recovery-self-test
           python3 scripts/quality/draft-ci-reference.py --self-test
           python3 -I scripts/quality/observe-draft-shadow.py --self-test
 
@@ -103,10 +120,23 @@ jobs:
         run: ./scripts/quality/Invoke-HaMiPreflight.ps1 -Phase Restore -Candidate $env:GITHUB_SHA -Base ([string]$env:BASE_SHA)
 
       - name: Record resolved dependency graph (no restore)
+        id: dependency-identity
         shell: pwsh
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || inputs.base_sha }}
-        run: ./scripts/quality/Invoke-HaMiPreflight.ps1 -Phase Dependencies -Candidate $env:GITHUB_SHA -Base ([string]$env:BASE_SHA)
+        run: |
+          ./scripts/quality/Invoke-HaMiPreflight.ps1 -Phase Dependencies -Candidate $env:GITHUB_SHA -Base ([string]$env:BASE_SHA)
+          $PSNativeCommandUseErrorActionPreference = $false
+          $identity = & python3 -I scripts/quality/draft-ci-reference.py --environment-identity
+          if ($LASTEXITCODE -eq 0 -and $identity -cmatch '^[a-f0-9]{64}$') {
+              Write-Host "HAMI_ENVIRONMENT_IDENTITY=$identity"
+              "identity=$identity" >> $env:GITHUB_OUTPUT
+          } else {
+              Write-Host 'HAMI_ENVIRONMENT_FALLBACK=unavailable'
+              'identity=' >> $env:GITHUB_OUTPUT
+          }
+          # The evidence helper is optional for Full, not for selective reuse.
+          $global:LASTEXITCODE = 0
 
       - name: Build
         shell: pwsh
@@ -143,10 +173,47 @@ jobs:
         run: dotnet run --project src/HaMi.Agentic.Cli/HaMi.Agentic.Cli.csproj --configuration Release --no-build -- development --repo . --agent-self-test
 
       - name: Verify exclusive developer job ownership across processes (offline)
-        run: dotnet run --project tests/HaMi.Agentic.JobState.Probe/HaMi.Agentic.JobState.Probe.csproj --configuration Release --no-build
+        id: probe-execution
+        shell: bash
+        env:
+          DRAFT_PROBE_ELIGIBLE: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft == true && github.event.action == 'synchronize' && !contains(github.event.pull_request.labels.*.name, 'ci:full') }}
+          DRAFT_PROBE_PROFILE: ${{ steps.test-scope.outputs.profile }}
+          DRAFT_PROBE_GROUPS: ${{ steps.test-scope.outputs.groups }}
+          REFERENCE_ENVIRONMENT: ${{ steps.test-scope.outputs.environment }}
+          CURRENT_ENVIRONMENT: ${{ steps.dependency-identity.outputs.identity }}
+        run: |
+          set -euo pipefail
+          if [[ "$DRAFT_PROBE_ELIGIBLE" == true && "$DRAFT_PROBE_PROFILE" == groups &&
+                "$CURRENT_ENVIRONMENT" =~ ^[a-f0-9]{64}$ && "$REFERENCE_ENVIRONMENT" == "$CURRENT_ENVIRONMENT" ]]; then
+            if [[ ! "$DRAFT_PROBE_GROUPS" =~ ^[a-z][a-z0-9-]*(,[a-z][a-z0-9-]*)*$ ]]; then
+              echo 'Invalid selected probe groups.'
+              exit 1
+            fi
+            IFS=',' read -r -a groups <<< "$DRAFT_PROBE_GROUPS"
+            python3 -I scripts/quality/select-draft-tests.py --run-probe-groups "${groups[@]}"
+          else
+            if [[ "$DRAFT_PROBE_PROFILE" == groups ]]; then
+              echo 'HAMI_SHADOW_FALLBACK=environment-identity-mismatch'
+            fi
+            dotnet run --project tests/HaMi.Agentic.JobState.Probe/HaMi.Agentic.JobState.Probe.csproj --configuration Release --no-build
+            echo "coverage=full" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Measure offline platform contract (shadow)
-        run: dotnet run --project tests/HaMi.Agentic.JobState.Probe/HaMi.Agentic.JobState.Probe.csproj --configuration Release --no-build -- --platform-contract-self-test
+        shell: bash
+        env:
+          PROBE_COVERAGE: ${{ steps.probe-execution.outputs.coverage }}
+        run: |
+          set -euo pipefail
+          if [[ "$PROBE_COVERAGE" == full ]]; then
+            # The successful immediately preceding Full probe on this runner
+            # already executed ownership and journal-core. Run the two other
+            # platform cases without claiming a standalone four-case pass.
+            dotnet run --project tests/HaMi.Agentic.JobState.Probe/HaMi.Agentic.JobState.Probe.csproj --configuration Release --no-build -- --platform-additional-cases
+            echo 'PLATFORM_COVERAGE: ownership and journal-core supplied by same-job Full probe'
+          else
+            dotnet run --project tests/HaMi.Agentic.JobState.Probe/HaMi.Agentic.JobState.Probe.csproj --configuration Release --no-build -- --platform-contract-self-test
+          fi
 
       - name: Verify production-verify CLI dispatch reaches reviewed contract gate (offline)
         shell: bash
@@ -383,7 +450,12 @@ jobs:
         run: dotnet run --project src/HaMi.Agentic.Cli/HaMi.Agentic.Cli.csproj --configuration Release --no-build -- development --repo . --agent-self-test
 
       - name: Verify exclusive developer job ownership across processes (offline)
-        run: dotnet run --project tests/HaMi.Agentic.JobState.Probe/HaMi.Agentic.JobState.Probe.csproj --configuration Release --no-build
+        # Full inventory, no impact-based omissions. Only the two reviewed
+        # recovery groups may overlap; the efficiency experiment stays exclusive.
+        shell: pwsh
+        run: |
+          python -I scripts/quality/select-draft-tests.py --run-windows-full-probe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Validate general C# sandbox runner input isolation on Windows (offline)
         run: dotnet run --project src/HaMi.Agentic.Cli/HaMi.Agentic.Cli.csproj --configuration Release --no-build -- development --repo . --sandbox-run-self-test

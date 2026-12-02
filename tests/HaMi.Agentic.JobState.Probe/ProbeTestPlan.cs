@@ -2,7 +2,17 @@ using System.Diagnostics;
 
 internal static class ProbeTestPlan
 {
+    internal const string ProfileContract = "profile-contract";
+    internal const string BudgetRules = "budget-rules";
+    internal const string ApplicationStatus = "application-status";
     internal const string Profile = "profile-abandonment";
+    internal const string SelectionJournal = "selection-journal";
+    internal const string SelectionPair = "selection-pair";
+    internal const string StatusAuthority = "status-authority";
+    internal const string StatusJournal = "status-journal";
+    internal const string StatusVerifier = "status-verifier";
+    internal const string StatusExecution = "status-execution";
+    internal const string StatusCorrection = "status-correction";
     internal const string Ownership = "ownership";
     internal const string ModelDispatch = "model-dispatch";
     internal const string GuestCapture = "guest-capture";
@@ -15,7 +25,8 @@ internal static class ProbeTestPlan
 
     internal static IReadOnlyList<string> Groups { get; } =
     [
-        Profile, Ownership, ModelDispatch, GuestCapture, JournalCore, JournalModel,
+        ProfileContract, BudgetRules, ApplicationStatus, Profile, SelectionJournal, SelectionPair, StatusAuthority, StatusJournal,
+        StatusVerifier, StatusExecution, StatusCorrection, Ownership, ModelDispatch, GuestCapture, JournalCore, JournalModel,
         JournalFormatter, JournalFinal, JournalAdmission, JournalEfficiency
     ];
 

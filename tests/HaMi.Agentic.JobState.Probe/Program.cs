@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Reflection;
 using HaMi.Agentic.Cli.Features.Development;
+using HaMi.Agentic.Verification;
 
 internal static class Program
 {
@@ -356,6 +357,12 @@ internal static class Program
             return 0;
         }
 
+        if (args.Length == 1 && args[0] == "--platform-additional-cases")
+        {
+            await RunPlatformContractAsync(additionalOnly: true);
+            return 0;
+        }
+
         if (args.Length == 1 && args[0] == "--list-groups")
         {
             foreach (string group in ProbeTestPlan.Groups)
@@ -374,41 +381,73 @@ internal static class Program
 
         var elapsed = Stopwatch.StartNew();
         Console.WriteLine("PROBE_START: " + (selected ?? "full"));
-        if (ProbeTestPlan.Includes(selected, ProbeTestPlan.Profile))
+        if (ProbeTestPlan.Includes(selected, ProbeTestPlan.ProfileContract))
         {
-            await ProbeTestPlan.RunGroupAsync(ProbeTestPlan.Profile, async () =>
+            await ProbeTestPlan.RunGroupAsync(ProbeTestPlan.ProfileContract, () =>
             {
                 PairAcceptanceProfile.SelfTest();
-                AutonomousCorrectionBudgetProbe.Run();
-                await PersistenceBridgeProbe.SelfTestAbandonmentAsync();
-                await PersistenceBridgeProbe.SelfTestSelectionJournalAsync();
-                await PersistenceBridgeProbe.SelfTestSelectionPairAsync();
-                // The normal CI checkout is complete and starts at the repository root.
-                // Keep the status tests in the existing profile group, not a second workflow.
-                string repo = Directory.GetCurrentDirectory();
-                await OrderStatusAuthorityTests.SelfTestAsync(repo);
-                await PersistenceBridgeProbe.SelfTestStatusSelectionJournalAsync(repo);
-                await OrderStatusVerifierTests.SelfTestAsync(repo);
-                await PersistenceBridgeProbe.SelfTestStatusExecutionAsync(repo);
-                await PersistenceBridgeProbe.SelfTestStatusExecutionAsync(repo, correction: true);
+                return Task.CompletedTask;
             });
         }
+        if (ProbeTestPlan.Includes(selected, ProbeTestPlan.BudgetRules))
+        {
+            await ProbeTestPlan.RunGroupAsync(ProbeTestPlan.BudgetRules, () =>
+            {
+                AutonomousCorrectionBudgetProbe.Run();
+                return Task.CompletedTask;
+            });
+        }
+        if (ProbeTestPlan.Includes(selected, ProbeTestPlan.ApplicationStatus))
+        {
+            await ProbeTestPlan.RunGroupAsync(ProbeTestPlan.ApplicationStatus, () =>
+            {
+                StatusProjectionChecks.Verify();
+                StatusFormatterChecks.Verify();
+                Console.WriteLine("PASS: actual execution-status projection and formatter satisfy the reviewed application checks.");
+                return Task.CompletedTask;
+            });
+        }
+        if (ProbeTestPlan.Includes(selected, ProbeTestPlan.Profile))
+            await ProbeTestPlan.RunGroupAsync(ProbeTestPlan.Profile, PersistenceBridgeProbe.SelfTestAbandonmentAsync);
+        if (ProbeTestPlan.Includes(selected, ProbeTestPlan.SelectionJournal))
+            await ProbeTestPlan.RunGroupAsync(ProbeTestPlan.SelectionJournal, () =>
+                PersistenceBridgeProbe.SelfTestSelectionJournalAsync());
+        if (ProbeTestPlan.Includes(selected, ProbeTestPlan.SelectionPair))
+            await ProbeTestPlan.RunGroupAsync(ProbeTestPlan.SelectionPair, () =>
+                PersistenceBridgeProbe.SelfTestSelectionPairAsync());
+        if (ProbeTestPlan.Includes(selected, ProbeTestPlan.StatusAuthority))
+            await ProbeTestPlan.RunGroupAsync(ProbeTestPlan.StatusAuthority, () =>
+                OrderStatusAuthorityTests.SelfTestAsync(Directory.GetCurrentDirectory()));
+        if (ProbeTestPlan.Includes(selected, ProbeTestPlan.StatusJournal))
+            await ProbeTestPlan.RunGroupAsync(ProbeTestPlan.StatusJournal, () =>
+                PersistenceBridgeProbe.SelfTestStatusSelectionJournalAsync(Directory.GetCurrentDirectory()));
+        if (ProbeTestPlan.Includes(selected, ProbeTestPlan.StatusVerifier))
+            await ProbeTestPlan.RunGroupAsync(ProbeTestPlan.StatusVerifier, () =>
+                OrderStatusVerifierTests.SelfTestAsync(Directory.GetCurrentDirectory()));
+        if (ProbeTestPlan.Includes(selected, ProbeTestPlan.StatusExecution))
+            await ProbeTestPlan.RunGroupAsync(ProbeTestPlan.StatusExecution, () =>
+                PersistenceBridgeProbe.SelfTestStatusExecutionAsync(Directory.GetCurrentDirectory()));
+        if (ProbeTestPlan.Includes(selected, ProbeTestPlan.StatusCorrection))
+            await ProbeTestPlan.RunGroupAsync(ProbeTestPlan.StatusCorrection, () =>
+                PersistenceBridgeProbe.SelfTestStatusExecutionAsync(Directory.GetCurrentDirectory(), correction: true));
         if (ProbeTestPlan.Includes(selected, ProbeTestPlan.Ownership))
             await ProbeTestPlan.RunGroupAsync(ProbeTestPlan.Ownership, RunOwnershipAsync);
-        if (selected is not (ProbeTestPlan.Profile or ProbeTestPlan.Ownership))
+        if (selected is null or ProbeTestPlan.ModelDispatch or ProbeTestPlan.GuestCapture
+            or ProbeTestPlan.JournalCore or ProbeTestPlan.JournalModel or ProbeTestPlan.JournalFormatter
+            or ProbeTestPlan.JournalFinal or ProbeTestPlan.JournalAdmission or ProbeTestPlan.JournalEfficiency)
             await PersistenceBridgeProbe.RunAsync(Prefix, Start,
                 (root, expected) => ExpectProbeAsync(root, expected, "bridge-probe"), selected);
         Console.WriteLine(FormattableString.Invariant($"PROBE_PASS: {selected ?? "full"}; elapsedMs={elapsed.ElapsedMilliseconds}"));
         return 0;
     }
 
-    private static async Task RunPlatformContractAsync()
+    private static async Task RunPlatformContractAsync(bool additionalOnly = false)
     {
         string platform = OperatingSystem.IsWindows() ? "windows"
             : OperatingSystem.IsLinux() ? "linux"
             : throw new PlatformNotSupportedException("Platform contract requires Windows or Linux.");
         var total = Stopwatch.StartNew();
-        Console.WriteLine("PLATFORM_START: " + platform);
+        Console.WriteLine((additionalOnly ? "PLATFORM_ADDITIONAL_START: " : "PLATFORM_START: ") + platform);
 
         await RunCaseAsync("private-storage", () =>
         {
@@ -420,12 +459,18 @@ internal static class Program
             TestPlatformChildEnvironment();
             return Task.CompletedTask;
         });
-        await RunCaseAsync("ownership-and-process-cleanup", RunOwnershipAsync);
-        await RunCaseAsync("native-journal-recovery", () => PersistenceBridgeProbe.RunAsync(
-            Prefix, Start, (root, expected) => ExpectProbeAsync(root, expected, "bridge-probe"),
-            ProbeTestPlan.JournalCore));
-
-        Console.WriteLine(FormattableString.Invariant($"PLATFORM_PASS: {platform}; elapsedMs={total.ElapsedMilliseconds}; cases=4"));
+        if (!additionalOnly)
+        {
+            await RunCaseAsync("ownership-and-process-cleanup", RunOwnershipAsync);
+            await RunCaseAsync("native-journal-recovery", () => PersistenceBridgeProbe.RunAsync(
+                Prefix, Start, (root, expected) => ExpectProbeAsync(root, expected, "bridge-probe"),
+                ProbeTestPlan.JournalCore));
+            Console.WriteLine(FormattableString.Invariant($"PLATFORM_PASS: {platform}; elapsedMs={total.ElapsedMilliseconds}; cases=4"));
+        }
+        else
+        {
+            Console.WriteLine(FormattableString.Invariant($"PLATFORM_ADDITIONAL_PASS: {platform}; elapsedMs={total.ElapsedMilliseconds}; cases=2"));
+        }
 
         static async Task RunCaseAsync(string name, Func<Task> run)
         {

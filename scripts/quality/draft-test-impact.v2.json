@@ -1,0 +1,459 @@
+{
+  "schemaVersion": 2,
+  "groups": [
+    "profile-contract",
+    "budget-rules",
+    "application-status",
+    "profile-abandonment",
+    "selection-journal",
+    "selection-pair",
+    "status-authority",
+    "status-journal",
+    "status-verifier",
+    "status-execution",
+    "status-correction",
+    "ownership",
+    "model-dispatch",
+    "guest-capture",
+    "journal-core",
+    "journal-model",
+    "journal-formatter",
+    "journal-final",
+    "journal-admission",
+    "journal-efficiency"
+  ],
+  "groupDimensions": {
+    "profile-contract": {
+      "responsibilities": [
+        "developer",
+        "execution-platform"
+      ],
+      "testKinds": [
+        "component"
+      ],
+      "platform": "independent",
+      "concerns": [
+        "assignment",
+        "approval-binding",
+        "budget",
+        "model-configuration"
+      ]
+    },
+    "budget-rules": {
+      "responsibilities": [
+        "execution-platform"
+      ],
+      "testKinds": [
+        "unit",
+        "component"
+      ],
+      "platform": "independent",
+      "concerns": [
+        "budget",
+        "admission",
+        "ledger-fold"
+      ]
+    },
+    "application-status": {
+      "responsibilities": [
+        "application"
+      ],
+      "testKinds": [
+        "unit",
+        "component"
+      ],
+      "platform": "independent",
+      "concerns": [
+        "execution-status",
+        "status-projection",
+        "status-format",
+        "culture-invariance",
+        "reviewed-acceptance-checks"
+      ]
+    },
+    "profile-abandonment": {
+      "responsibilities": [
+        "execution-platform"
+      ],
+      "testKinds": [
+        "integration"
+      ],
+      "platform": "linux-windows",
+      "concerns": [
+        "abandonment",
+        "registry",
+        "protected-storage"
+      ]
+    },
+    "selection-journal": {
+      "responsibilities": [
+        "developer",
+        "execution-platform"
+      ],
+      "testKinds": [
+        "integration"
+      ],
+      "platform": "linux-windows",
+      "concerns": [
+        "selection",
+        "persistence",
+        "recovery",
+        "protected-storage"
+      ]
+    },
+    "selection-pair": {
+      "responsibilities": [
+        "developer",
+        "execution-platform"
+      ],
+      "testKinds": [
+        "integration"
+      ],
+      "platform": "linux-windows",
+      "concerns": [
+        "selection",
+        "pair-verification",
+        "git-fixture",
+        "persistence"
+      ]
+    },
+    "status-authority": {
+      "responsibilities": [
+        "developer",
+        "execution-platform"
+      ],
+      "testKinds": [
+        "integration"
+      ],
+      "platform": "linux-windows",
+      "concerns": [
+        "approval-binding",
+        "git-baseline",
+        "catalog",
+        "policy",
+        "verifier"
+      ]
+    },
+    "status-journal": {
+      "responsibilities": [
+        "developer",
+        "execution-platform"
+      ],
+      "testKinds": [
+        "integration"
+      ],
+      "platform": "linux-windows",
+      "concerns": [
+        "selection",
+        "persistence",
+        "status",
+        "recovery"
+      ]
+    },
+    "status-verifier": {
+      "responsibilities": [
+        "developer",
+        "execution-platform"
+      ],
+      "testKinds": [
+        "integration"
+      ],
+      "platform": "linux-windows",
+      "concerns": [
+        "status",
+        "verifier",
+        "protected-evidence",
+        "filesystem"
+      ]
+    },
+    "status-execution": {
+      "responsibilities": [
+        "developer",
+        "execution-platform"
+      ],
+      "testKinds": [
+        "integration"
+      ],
+      "platform": "linux-windows",
+      "concerns": [
+        "status",
+        "orchestration",
+        "verification",
+        "persistence"
+      ]
+    },
+    "status-correction": {
+      "responsibilities": [
+        "developer",
+        "execution-platform"
+      ],
+      "testKinds": [
+        "integration"
+      ],
+      "platform": "linux-windows",
+      "concerns": [
+        "status",
+        "correction",
+        "orchestration",
+        "verification",
+        "persistence"
+      ]
+    },
+    "ownership": {
+      "responsibilities": [
+        "execution-platform"
+      ],
+      "testKinds": [
+        "integration",
+        "platform"
+      ],
+      "platform": "linux-windows",
+      "concerns": [
+        "ownership",
+        "process",
+        "filesystem",
+        "cleanup"
+      ]
+    },
+    "model-dispatch": {
+      "responsibilities": [
+        "developer",
+        "execution-platform"
+      ],
+      "testKinds": [
+        "component",
+        "integration"
+      ],
+      "platform": "linux-windows",
+      "concerns": [
+        "model-adapter",
+        "dispatch",
+        "protected-evidence"
+      ]
+    },
+    "guest-capture": {
+      "responsibilities": [
+        "execution-platform"
+      ],
+      "testKinds": [
+        "integration"
+      ],
+      "platform": "linux-windows",
+      "concerns": [
+        "sandbox",
+        "guest-report",
+        "protected-storage",
+        "cleanup"
+      ]
+    },
+    "journal-core": {
+      "responsibilities": [
+        "execution-platform"
+      ],
+      "testKinds": [
+        "integration",
+        "platform"
+      ],
+      "platform": "linux-windows",
+      "concerns": [
+        "persistence",
+        "native-sqlite",
+        "recovery",
+        "ownership"
+      ]
+    },
+    "journal-model": {
+      "responsibilities": [
+        "developer",
+        "execution-platform"
+      ],
+      "testKinds": [
+        "integration"
+      ],
+      "platform": "linux-windows",
+      "concerns": [
+        "model-dispatch",
+        "persistence",
+        "recovery",
+        "evidence"
+      ]
+    },
+    "journal-formatter": {
+      "responsibilities": [
+        "developer",
+        "execution-platform"
+      ],
+      "testKinds": [
+        "integration"
+      ],
+      "platform": "linux-windows",
+      "concerns": [
+        "formatter-verification",
+        "git-fixture",
+        "persistence",
+        "recovery"
+      ]
+    },
+    "journal-final": {
+      "responsibilities": [
+        "developer",
+        "execution-platform"
+      ],
+      "testKinds": [
+        "integration"
+      ],
+      "platform": "linux-windows",
+      "concerns": [
+        "final-verification",
+        "git-fixture",
+        "persistence",
+        "recovery"
+      ]
+    },
+    "journal-admission": {
+      "responsibilities": [
+        "execution-platform"
+      ],
+      "testKinds": [
+        "integration"
+      ],
+      "platform": "linux-windows",
+      "concerns": [
+        "budget",
+        "admission",
+        "git-fixture",
+        "persistence",
+        "recovery"
+      ]
+    },
+    "journal-efficiency": {
+      "responsibilities": [
+        "execution-platform"
+      ],
+      "testKinds": [
+        "integration"
+      ],
+      "platform": "linux-windows",
+      "concerns": [
+        "recovery",
+        "efficiency",
+        "git-fixture",
+        "persistence"
+      ]
+    }
+  },
+  "paths": {
+    "src/HaMi.Agentic.Cli/Features/Development/DevelopmentOrderOperationLedgerTests.cs": {
+      "groups": [
+        "journal-core",
+        "journal-model",
+        "journal-formatter",
+        "journal-final",
+        "journal-admission",
+        "journal-efficiency"
+      ],
+      "reason": "Test-only reducer fixtures; journal replay, reservation, evidence, budget and acceptance depend on the same ledger. Retain the complete CLI development self-test.",
+      "dependentPaths": []
+    },
+    "tests/HaMi.Agentic.JobState.Probe/AutonomousCorrectionBudgetProbe.cs": {
+      "groups": [
+        "budget-rules"
+      ],
+      "reason": "Test-only reducer fixture. Called by the budget-rules group (and explicit offline operator self-test); production dependency changes remain Full.",
+      "dependentPaths": []
+    },
+    "tests/HaMi.Agentic.JobState.Probe/AutonomousCorrectionAdmissionProbe.cs": {
+      "groups": [
+        "budget-rules"
+      ],
+      "reason": "Test-only reducer fixture. Called by the budget-rules group (and explicit offline operator self-test); production dependency changes remain Full.",
+      "dependentPaths": []
+    },
+    "src/HaMi.Agentic.Cli/Features/Development/OrderStatusSpecialists.cs": {
+      "groups": [
+        "status-authority",
+        "status-journal",
+        "status-verifier",
+        "status-execution",
+        "status-correction"
+      ],
+      "reason": "Bounded #83 specialists: catalog creation and specialist configuration hashes feed status authority, selection journal, verifier, execution and correction. Retain the full CLI development self-test (including specialist fixtures). Shared admission, dispatch, storage and policy implementations remain Full.",
+      "dependentPaths": []
+    },
+    "prompts/development/OrderStatusProjection.prompty": {
+      "groups": [],
+      "reason": "Embedded resource loaded by OrderStatusSpecialists.Require; specialist identity and configuration flow through the catalog and status verifier/execution. Follow the reviewed dependent path.",
+      "dependentPaths": [
+        "src/HaMi.Agentic.Cli/Features/Development/OrderStatusSpecialists.cs"
+      ]
+    },
+    "prompts/development/OrderStatusFormatter.prompty": {
+      "groups": [],
+      "reason": "Embedded resource loaded by OrderStatusSpecialists.Require; specialist identity and configuration flow through the catalog and status verifier/execution. Follow the reviewed dependent path.",
+      "dependentPaths": [
+        "src/HaMi.Agentic.Cli/Features/Development/OrderStatusSpecialists.cs"
+      ]
+    },
+    "prompts/development/OrderAgentSelection.prompty": {
+      "groups": [
+        "selection-journal",
+        "selection-pair",
+        "status-authority",
+        "status-journal",
+        "status-verifier",
+        "status-execution",
+        "status-correction"
+      ],
+      "reason": "Embedded selection prompt used by OrderAgentSelection; ConfigurationHash is bound through OrderSelectionIntent.Create, including status authority and verifier; pair and status selection/recovery/execution depend on it. Full CLI development self-test remains required.",
+      "dependentPaths": []
+    },
+    "src/HaMi.Agentic.Cli/Features/Development/OrderStatusAuthorityTests.cs": {
+      "groups": [
+        "status-authority"
+      ],
+      "reason": "Existing offline status-authority test entry point in Program; no production implementation change.",
+      "dependentPaths": []
+    },
+    "tests/HaMi.Agentic.JobState.Probe/OrderStatusVerifierTests.cs": {
+      "groups": [
+        "status-verifier"
+      ],
+      "reason": "Existing isolated verifier test entry point in Program; no production implementation change.",
+      "dependentPaths": []
+    },
+    "src/HaMi.Agentic.Cli/Features/Development/OrderExecutionStatusFormatter.cs": {
+      "groups": [
+        "application-status"
+      ],
+      "reason": "Actual #83 application formatter, directly exercised by the existing reviewed formatter checks linked into the probe. No journal/dispatch execution needed; build and other mandatory gates remain.",
+      "dependentPaths": []
+    },
+    "src/HaMi.Agentic.Cli/Features/Development/OrderExecutionStatus.cs": {
+      "groups": [
+        "application-status"
+      ],
+      "reason": "Actual #83 application projection; both reviewed projection and formatter checks exercise the compiled application. Formatting depends on the projected values.",
+      "dependentPaths": [
+        "src/HaMi.Agentic.Cli/Features/Development/OrderExecutionStatusFormatter.cs"
+      ]
+    },
+    "samples/DevelopmentOrder/execution-status-order.fixture.json": {
+      "groups": [
+        "status-authority",
+        "status-journal",
+        "status-verifier",
+        "status-execution",
+        "status-correction"
+      ],
+      "reason": "Exact fixture consumed by status authority, selection journal, verifier and execution/correction tests. Contract and specialist fixtures remain covered by mandatory CLI development self-test. Real verifier oracle assets and shared approval/store/dispatch code remain Full.",
+      "dependentPaths": []
+    },
+    "tests/HaMi.Agentic.JobState.Probe/SelectionPairProbe.cs": {
+      "groups": [
+        "selection-pair"
+      ],
+      "reason": "Test-only file contains the single existing SelfTestSelectionPairAsync entry point, called by selection-pair; no production implementation change.",
+      "dependentPaths": []
+    }
+  }
+}
