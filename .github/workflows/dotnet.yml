@@ -104,6 +104,7 @@ jobs:
           python3 scripts/quality/select-draft-tests.py --self-test
           python3 scripts/quality/select-draft-tests.py --shadow-self-test
           python3 scripts/quality/select-draft-tests.py --cumulative-self-test
+          python3 scripts/quality/select-draft-tests.py --parallel-recovery-self-test
           python3 scripts/quality/draft-ci-reference.py --self-test
           python3 -I scripts/quality/observe-draft-shadow.py --self-test
 
@@ -434,7 +435,12 @@ jobs:
         run: dotnet run --project src/HaMi.Agentic.Cli/HaMi.Agentic.Cli.csproj --configuration Release --no-build -- development --repo . --agent-self-test
 
       - name: Verify exclusive developer job ownership across processes (offline)
-        run: dotnet run --project tests/HaMi.Agentic.JobState.Probe/HaMi.Agentic.JobState.Probe.csproj --configuration Release --no-build
+        # Full inventory, no impact-based omissions. Only the two reviewed
+        # recovery groups may overlap; the efficiency experiment stays exclusive.
+        shell: pwsh
+        run: |
+          python -I scripts/quality/select-draft-tests.py --run-windows-full-probe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Validate general C# sandbox runner input isolation on Windows (offline)
         run: dotnet run --project src/HaMi.Agentic.Cli/HaMi.Agentic.Cli.csproj --configuration Release --no-build -- development --repo . --sandbox-run-self-test
