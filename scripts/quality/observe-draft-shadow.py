@@ -1,7 +1,8 @@
 """Read-only Draft shadow composition for the public HaMi Agent repository.
 
 This entry point is extracted from the protected base, never from a candidate.
-Its output is diagnostic only; it cannot set a CI execution profile.
+Shadow observation remains diagnostic. The separate CI output entry point
+is disabled until an explicit reviewed activation.
 """
 import json
 import os
@@ -17,6 +18,9 @@ PREFIX = "repos/" + REPOSITORY
 WORKFLOW_ID = 421628858
 MAX_BYTES = 16 * 1024 * 1024
 FILES = ("observe-draft-shadow.py", "select-draft-tests.py", "draft-ci-reference.py")
+# Owner activation requires a separately reviewed change after real shadow
+# acceptance. Neither a PR label nor candidate-supplied JSON enables this.
+SELECTIVE_DRAFT_ENABLED = False
 
 
 def require(condition):
@@ -143,6 +147,56 @@ def observe():
         return fallback("public-shadow-context-unavailable")
 
 
+def ci_groups(plan, enabled, inventory, base, merge, run_id):
+    """Return canonical Linux groups only for an explicitly enabled, qualified plan."""
+    if enabled is not True:
+        return []
+    try:
+        require(isinstance(plan, dict)
+                and plan["mode"] == "shadow"
+                and plan["profile"] == "groups"
+                and plan["reason"] == "reviewed-path-union"
+                and plan["selectionAuthorized"] is False
+                and all(re.fullmatch(r"[0-9a-f]{40}", value) and value != "0" * 40
+                        for value in (base, merge, plan["referenceMerge"],
+                                      plan["referenceTree"], plan["currentTree"]))
+                and plan["base"] == base and plan["currentMerge"] == merge
+                and type(run_id) is int and run_id > 0
+                and type(plan["currentRunId"]) is int and plan["currentRunId"] == run_id
+                and type(plan["referenceRunId"]) is int
+                and 0 < plan["referenceRunId"] != run_id)
+        groups = plan["groups"]
+        require(isinstance(groups, list) and 0 < len(groups) < len(inventory)
+                and all(isinstance(group, str) and group in inventory for group in groups)
+                and groups == [group for group in inventory if group in groups]
+                and plan["omittedGroups"] == [group for group in inventory if group not in groups]
+                and plan["platformCandidates"]["linux"] == groups
+                and isinstance(plan["changedPaths"], list) and bool(plan["changedPaths"]))
+        return groups
+    except (KeyError, TypeError, AttributeError, ValueError):
+        return []
+
+
+def emit_ci_groups():
+    # The shell captures stdout only after successful process completion.
+    # No observer output is treated as shell code or arbitrary CI output.
+    plan = observe()
+    print("HAMI_SHADOW_PLAN=" + json.dumps(plan, sort_keys=True), file=sys.stderr)
+    if SELECTIVE_DRAFT_ENABLED is not True:
+        print("HAMI_SELECTION_DISABLED=owner-activation-required", file=sys.stderr)
+        return
+    if plan.get("profile") != "groups":
+        return
+    try:
+        selector = runpy.run_path(str(Path(__file__).resolve().with_name("select-draft-tests.py")))
+        groups = ci_groups(plan, SELECTIVE_DRAFT_ENABLED, selector["PROBE_GROUPS"],
+                           os.environ["BASE_SHA"], os.environ["GITHUB_SHA"], int(os.environ["GITHUB_RUN_ID"]))
+        if groups:
+            print(",".join(groups))
+    except (KeyError, TypeError, AttributeError, OSError, ValueError, SyntaxError):
+        return
+
+
 def self_test():
     current = (12, 12, 79, "head-new", "base", "in_progress", None)
     def run(number, pr=79, head="head-old", base="base", status="completed", conclusion="success"):
@@ -178,12 +232,35 @@ def self_test():
             continue
         raise ValueError("Unsafe endpoint accepted")
     require(fallback("test")["selectionAuthorized"] is False)
+    groups = ("profile-contract", "budget-rules", "ownership")
+    base, merge, reference, tree = ("a" * 40, "b" * 40, "c" * 40, "d" * 40)
+    plan = {"mode": "shadow", "profile": "groups", "reason": "reviewed-path-union",
+            "selectionAuthorized": False, "base": base, "currentMerge": merge,
+            "referenceMerge": reference, "referenceTree": tree, "currentTree": tree,
+            "referenceRunId": 10, "currentRunId": 12, "groups": ["budget-rules"],
+            "omittedGroups": ["profile-contract", "ownership"],
+            "platformCandidates": {"linux": ["budget-rules"], "windows": []},
+            "changedPaths": ["reviewed.cs"]}
+    require(ci_groups(plan, False, groups, base, merge, 12) == [])
+    require(ci_groups(plan, True, groups, base, merge, 12) == ["budget-rules"])
+    require(ci_groups(plan, "true", groups, base, merge, 12) == [])
+    require(ci_groups(fallback("missing-reference"), True, groups, base, merge, 12) == [])
+    for change in ({"profile": "full"}, {"selectionAuthorized": True},
+                   {"currentMerge": reference}, {"base": reference}, {"currentRunId": 11},
+                   {"referenceRunId": 12}, {"referenceRunId": True},
+                   {"groups": []}, {"groups": list(groups)}, {"groups": ["unknown"]},
+                   {"groups": ["budget-rules", "budget-rules"]}, {"omittedGroups": []},
+                   {"platformCandidates": {"linux": ["ownership"]}}, {"changedPaths": []}):
+        require(ci_groups(dict(plan, **change), True, groups, base, merge, 12) == [])
+    print("PASS: qualified canonical CI groups, explicit activation and full fallback.")
     print("DRAFT_PUBLIC_SHADOW_SELF_TEST_PASS")
 
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--self-test"]:
         self_test()
+    elif sys.argv[1:] == ["--ci-groups"]:
+        emit_ci_groups()
     elif not sys.argv[1:]:
         print("HAMI_SHADOW_PLAN=" + json.dumps(observe(), sort_keys=True))
     else:
