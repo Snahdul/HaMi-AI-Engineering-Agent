@@ -123,6 +123,36 @@ def require_full_probe(log, step):
             and not any(line.startswith("PROBE_SELECTION_PASS:") for line in lines))
 
 
+def require_selective_probe(log, steps, probe):
+    selections = [step for step in steps if step["name"] == "Select incremental Draft Linux tests"]
+    require(len(selections) == 1 and selections[0]["conclusion"] == "success")
+    scope = step_lines(log, selections[0])
+    records = [line for line in scope if line.startswith("HAMI_SHADOW_PLAN=")]
+    require(len(records) == 1)
+    plan = json.loads(records[0].split("=", 1)[1])
+    groups = plan["groups"]
+    require(plan["profile"] == "groups" and plan["mode"] == "shadow"
+            and plan["selectionAuthorized"] is False
+            and positive_id(plan["referenceRunId"]) and positive_id(plan["effectiveReferenceRunId"])
+            and isinstance(groups, list) and 0 < len(groups) <= 64
+            and all(isinstance(group, str) and re.fullmatch(r"[a-z][a-z0-9-]*", group)
+                    for group in groups)
+            and len(groups) == len(set(groups))
+            and scope.count("Draft test profile: groups (" + ",".join(groups) + ")") == 1)
+    lines = step_lines(log, probe)
+    markers = [line for line in lines if line.startswith(("PROBE_START:", "PROBE_GROUP_START:",
+               "PROBE_GROUP_PASS:", "PROBE_PASS:", "PROBE_SELECTION_PASS:"))]
+    require(len(markers) == 4 * len(groups) + 1)
+    for index, group in enumerate(groups):
+        start, group_start, group_pass, passed = markers[index * 4:index * 4 + 4]
+        require(start == "PROBE_START: " + group and group_start == "PROBE_GROUP_START: " + group
+                and re.fullmatch(r"PROBE_GROUP_PASS: " + re.escape(group)
+                                 + r"; elapsedMs=[0-9]+(?:; scenarios=[0-9]+)?", group_pass)
+                and re.fullmatch(r"PROBE_PASS: " + re.escape(group) + r"; elapsedMs=[0-9]+", passed))
+    require(markers[-1] == "PROBE_SELECTION_PASS: " + ",".join(groups))
+    return plan, groups
+
+
 def reviewed_infrastructure(entries):
     require(entries["truncated"] is False)
     paths = [entry["path"] for entry in entries["tree"]]
@@ -135,8 +165,8 @@ def reviewed_infrastructure(entries):
     return selected
 
 
-def observe(run_id, pr_number, api):
-    """Observe one full Linux run through a trusted, read-only API transport."""
+def observe(run_id, pr_number, api, allow_selective=False):
+    """Observe a Full run, or explicitly collect separately typed selective evidence."""
     stage = "input"
     try:
         require(positive_id(run_id) and positive_id(pr_number))
@@ -193,7 +223,13 @@ def observe(run_id, pr_number, api):
         stage = "full-probe-evidence"
         probe = next(step for step in steps if step["name"] ==
                      "Verify exclusive developer job ownership across processes (offline)")
-        require_full_probe(log, probe)
+        selection_plan, executed = None, None
+        if (allow_selective is True and job["name"] == "Draft Linux build"
+                and any(line.startswith("PROBE_SELECTION_PASS:") for line in step_lines(log, probe))):
+            stage = "selective-probe-evidence"
+            selection_plan, executed = require_selective_probe(log, steps, probe)
+        else:
+            require_full_probe(log, probe)
         stage = "merge-api"
         commit = api(f"{prefix}/git/commits/{merge}")
         stage = "merge-identity"
@@ -206,12 +242,21 @@ def observe(run_id, pr_number, api):
         stage = "infrastructure-identity"
         require(reviewed_infrastructure(api(f"{prefix}/git/trees/{tree}"))
                 == reviewed_infrastructure(api(f"{prefix}/git/trees/{base_commit['tree']['sha']}")))
-        return {"mode": "shadow", "observation": "full-linux-run",
-                "runId": run_id, "runNumber": run["run_number"], "jobId": job["id"],
-                "base": base, "head": head, "merge": merge, "tree": tree,
-                "profile": "full", "conclusion": "success",
-                "historyComplete": False, "historyInterrupted": None,
-                "selectionAuthorized": False}
+        result = {"mode": "shadow", "observation": "full-linux-run",
+                  "runId": run_id, "runNumber": run["run_number"], "jobId": job["id"],
+                  "base": base, "head": head, "merge": merge, "tree": tree,
+                  "profile": "full", "conclusion": "success",
+                  "historyComplete": False, "historyInterrupted": None,
+                  "selectionAuthorized": False}
+        if selection_plan is not None:
+            stage = "selective-identity"
+            require(selection_plan["base"] == base and selection_plan["currentMerge"] == merge
+                    and selection_plan["currentTree"] == tree
+                    and type(selection_plan["currentRunId"]) is int
+                    and selection_plan["currentRunId"] == run_id)
+            result.update(observation="selective-linux-run", profile="groups",
+                          selectionPlan=selection_plan, executedGroups=executed)
+        return result
     except (KeyError, TypeError, AttributeError, IndexError, OSError, ValueError,
             OverflowError, subprocess.SubprocessError) as error:
         # Only fixed stage names and error categories; never expose raw API
@@ -250,7 +295,7 @@ def run_identity(run, pr_number=None):
             run["status"], run["conclusion"])
 
 
-def observe_history(reference_id, current_id, pr_number, api):
+def observe_history(reference_id, current_id, pr_number, api, verify_selective=None):
     stage = "reference"
     try:
         require(all(positive_id(value) for value in (reference_id, current_id, pr_number))
@@ -288,6 +333,7 @@ def observe_history(reference_id, current_id, pr_number, api):
         initial = inventory()
         previous = reference["head"]
         qualified = [reference_id]
+        effective = reference
 
         def ancestor(older, newer):
             if older == newer:
@@ -306,20 +352,24 @@ def observe_history(reference_id, current_id, pr_number, api):
             if run[2] != pr_number:
                 continue
             stage = "intervening-full-coverage"
-            proof = observe(run[0], pr_number, api)
-            require(proof["observation"] == "full-linux-run"
+            proof = observe(run[0], pr_number, api, allow_selective=verify_selective is not None)
+            require(proof["observation"] in ("full-linux-run", "selective-linux-run")
                     and proof["runNumber"] == number and proof["head"] == run[3]
                     and proof["base"] == reference["base"] == run[4])
+            if proof["observation"] == "selective-linux-run":
+                stage = "intervening-selective-coverage"
+                require(verify_selective is not None and verify_selective(reference, effective, proof) is True)
             stage = "intervening-ancestry"
             ancestor(previous, run[3])
             previous = run[3]
             qualified.append(run[0])
+            effective = proof
         stage = "current-ancestry"
         ancestor(previous, current[3])
         stage = "history-stability"
         require(inventory() == initial)
         require(run_identity(api(f"{prefix}/actions/runs/{current_id}"), pr_number) == current)
-        return {"mode": "shadow", "observation": "qualified-history-window",
+        result = {"mode": "shadow", "observation": "qualified-history-window",
                 "referenceRunId": reference_id, "currentRunId": current_id,
                 "referenceRunNumber": first, "currentRunNumber": last,
                 "qualifiedRunIds": qualified, "base": reference["base"],
@@ -328,6 +378,10 @@ def observe_history(reference_id, current_id, pr_number, api):
                 "profile": "full", "conclusion": "success",
                 "historyComplete": True, "historyInterrupted": False,
                 "selectionAuthorized": False}
+        if effective["runId"] != reference_id:
+            result["effectiveReference"] = {key: effective[key] for key in
+                                            ("runId", "base", "head", "merge", "tree", "profile")}
+        return result
     except (KeyError, TypeError, AttributeError, IndexError, OSError, ValueError,
             OverflowError, subprocess.SubprocessError):
         return {"mode": "shadow", "observation": "unqualified-history",
@@ -505,6 +559,68 @@ def self_test():
     result = observe_history(10, 12, 7, unstable)
     require(result["rejectionStage"] == "history-stability" and result["historyComplete"] is False)
     print("PASS: bounded complete CI history, interrupted/missing runs and stable snapshot fallback.")
+
+    selected = copy.deepcopy(run)
+    selected_head, selected_merge, selected_tree = ("6" * 40, "7" * 40, "8" * 40)
+    selected.update(id=11, run_number=21, head_sha=selected_head)
+    selected["pull_requests"][0]["head"]["sha"] = selected_head
+    selected_jobs = copy.deepcopy(jobs)
+    selected_job = selected_jobs["jobs"][0]
+    selected_job.update(id=31, run_id=11)
+    selected_job["steps"].insert(1, {"name": "Select incremental Draft Linux tests",
+                                    "status": "completed", "conclusion": "success",
+                                    "started_at": "2026-01-01T10:00:10Z",
+                                    "completed_at": "2026-01-01T10:00:11Z"})
+    plan = {"mode": "shadow", "profile": "groups", "selectionAuthorized": False,
+            "base": base, "currentMerge": selected_merge, "currentTree": selected_tree,
+            "referenceRunId": 10, "effectiveReferenceRunId": 10, "currentRunId": 11,
+            "groups": ["budget-rules"]}
+    selected_log = "\n".join((log.splitlines()[0], log.splitlines()[1],
+                    "2026-01-01T10:00:00.3Z " + selected_merge,
+                    "2026-01-01T10:00:10.1Z HAMI_SHADOW_PLAN=" + json.dumps(plan),
+                    "2026-01-01T10:00:10.2Z Draft test profile: groups (budget-rules)",
+                    "2026-01-01T10:01:00.1Z PROBE_START: budget-rules",
+                    "2026-01-01T10:01:00.2Z PROBE_GROUP_START: budget-rules",
+                    "2026-01-01T10:01:00.3Z PROBE_GROUP_PASS: budget-rules; elapsedMs=39",
+                    "2026-01-01T10:01:00.4Z PROBE_PASS: budget-rules; elapsedMs=41",
+                    "2026-01-01T10:01:00.5Z PROBE_SELECTION_PASS: budget-rules"))
+    extended = copy.deepcopy(history)
+    extended[history_endpoint]["workflow_runs"][1] = selected
+    extended.update({f"{prefix}/actions/runs/11": selected,
+                     f"{prefix}/actions/runs/11/attempts/1/jobs?per_page=100": selected_jobs,
+                     f"{prefix}/actions/jobs/31/logs": selected_log,
+                     f"{prefix}/git/commits/{selected_merge}": {"sha": selected_merge,
+                         "parents": [{"sha": base}, {"sha": selected_head}], "tree": {"sha": selected_tree}},
+                     f"{prefix}/git/trees/{selected_tree}": infrastructure})
+    for older, newer in ((head, selected_head), (selected_head, current["head_sha"])):
+        extended[f"{prefix}/compare/{older}...{newer}"] = {"status": "ahead", "behind_by": 0,
+            "base_commit": {"sha": older}, "merge_base_commit": {"sha": older}}
+    transport = lambda endpoint, raw=False: extended[endpoint]
+    require(observe(11, 7, transport)["observation"] == "unqualified")
+    selective = observe(11, 7, transport, allow_selective=True)
+    require(selective["observation"] == "selective-linux-run" and selective["profile"] == "groups")
+    require(observe_history(10, 12, 7, transport)["observation"] == "unqualified-history")
+    calls = []
+
+    def verify(anchor, previous, candidate):
+        calls.append((anchor["runId"], previous["runId"], candidate["runId"]))
+        return candidate["executedGroups"] == ["budget-rules"]
+
+    covered = observe_history(10, 12, 7, transport, verify)
+    require(covered["observation"] == "qualified-history-window"
+            and covered["qualifiedRunIds"] == [10, 11] and calls == [(10, 10, 11)]
+            and covered["effectiveReference"]["runId"] == 11
+            and covered["effectiveReference"]["profile"] == "groups"
+            and covered["merge"] == merge and covered["profile"] == "full")
+    require(observe_history(10, 12, 7, transport, lambda *_: False)["rejectionStage"]
+            == "intervening-selective-coverage")
+    for marker in ("PROBE_GROUP_PASS: budget-rules", "PROBE_SELECTION_PASS: budget-rules",
+                   "Draft test profile: groups (budget-rules)"):
+        broken = dict(extended)
+        broken[f"{prefix}/actions/jobs/31/logs"] = selected_log.replace(marker, "missing " + marker)
+        require(observe(11, 7, lambda endpoint, raw=False: broken[endpoint], allow_selective=True)
+                ["observation"] == "unqualified")
+    print("PASS: selective coverage requires separate evidence and independent replay.")
 
 
 if __name__ == "__main__":

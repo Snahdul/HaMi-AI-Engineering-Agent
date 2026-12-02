@@ -139,9 +139,18 @@ def observe():
         reference_id = select_reference(inventory, current, reference["run_identity"])
         if reference_id is None:
             return fallback("missing-reference")
+        verifier = None
+        if SELECTIVE_DRAFT_ENABLED is True:
+            newest = reference["observe"](reference_id, number, public_read, allow_selective=True)
+            if newest["observation"] == "selective-linux-run":
+                reference_id = newest["selectionPlan"]["referenceRunId"]
+            elif newest["observation"] != "full-linux-run":
+                return fallback("unqualified-latest-reference")
+            verifier = selector["verify_selective_history"]
         return selector["compose_shadow_plan"](
             "pull_request", event, merge, reference_id, current_id,
-            lambda ref, run, pr: reference["observe_history"](ref, run, pr, public_read))
+            lambda ref, run, pr: reference["observe_history"](ref, run, pr, public_read,
+                                                            verify_selective=verifier))
     except (KeyError, TypeError, AttributeError, IndexError, OSError, ValueError,
             OverflowError, subprocess.SubprocessError, SyntaxError):
         return fallback("public-shadow-context-unavailable")
@@ -159,12 +168,15 @@ def ci_groups(plan, enabled, inventory, base, merge, run_id):
                 and plan["selectionAuthorized"] is False
                 and all(re.fullmatch(r"[0-9a-f]{40}", value) and value != "0" * 40
                         for value in (base, merge, plan["referenceMerge"],
-                                      plan["referenceTree"], plan["currentTree"]))
+                                      plan["referenceTree"], plan["currentTree"],
+                                      plan["fullReferenceMerge"], plan["fullReferenceTree"]))
                 and plan["base"] == base and plan["currentMerge"] == merge
                 and type(run_id) is int and run_id > 0
                 and type(plan["currentRunId"]) is int and plan["currentRunId"] == run_id
                 and type(plan["referenceRunId"]) is int
-                and 0 < plan["referenceRunId"] != run_id)
+                and 0 < plan["referenceRunId"] != run_id
+                and type(plan["effectiveReferenceRunId"]) is int
+                and 0 < plan["effectiveReferenceRunId"] != run_id)
         groups = plan["groups"]
         require(isinstance(groups, list) and 0 < len(groups) < len(inventory)
                 and all(isinstance(group, str) and group in inventory for group in groups)
@@ -237,7 +249,8 @@ def self_test():
     plan = {"mode": "shadow", "profile": "groups", "reason": "reviewed-path-union",
             "selectionAuthorized": False, "base": base, "currentMerge": merge,
             "referenceMerge": reference, "referenceTree": tree, "currentTree": tree,
-            "referenceRunId": 10, "currentRunId": 12, "groups": ["budget-rules"],
+            "referenceRunId": 10, "effectiveReferenceRunId": 10, "currentRunId": 12,
+            "fullReferenceMerge": reference, "fullReferenceTree": tree, "groups": ["budget-rules"],
             "omittedGroups": ["profile-contract", "ownership"],
             "platformCandidates": {"linux": ["budget-rules"], "windows": []},
             "changedPaths": ["reviewed.cs"]}
@@ -248,6 +261,7 @@ def self_test():
     for change in ({"profile": "full"}, {"selectionAuthorized": True},
                    {"currentMerge": reference}, {"base": reference}, {"currentRunId": 11},
                    {"referenceRunId": 12}, {"referenceRunId": True},
+                   {"effectiveReferenceRunId": 12}, {"effectiveReferenceRunId": True},
                    {"groups": []}, {"groups": list(groups)}, {"groups": ["unknown"]},
                    {"groups": ["budget-rules", "budget-rules"]}, {"omittedGroups": []},
                    {"platformCandidates": {"linux": ["ownership"]}}, {"changedPaths": []}):

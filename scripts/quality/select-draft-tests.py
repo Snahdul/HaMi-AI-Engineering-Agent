@@ -369,7 +369,44 @@ REFERENCE_KEYS = {"base", "head", "merge", "tree", "profile",
                   "conclusion", "historyComplete", "historyInterrupted"}
 
 
-def cumulative_shadow_plan(event_name, event, current_merge, reference, read_git=git):
+def merge_delta_plan(base, previous, current_merge, current_tree, inspect):
+    def fallback(reason):
+        plan = shadow_plan(None, {})
+        plan["reason"] = reason
+        return plan
+
+    # Compare actual trees, not a workflow path string supplied by the PR.
+    # Both endpoints must use the exact quality infrastructure from base.
+    trusted = inspect("ls-tree", "-z", base, "--", *TRUSTED_PATHS)
+    if (not trusted or trusted != inspect("ls-tree", "-z", previous["merge"], "--", *TRUSTED_PATHS)
+            or trusted != inspect("ls-tree", "-z", current_merge, "--", *TRUSTED_PATHS)):
+        return fallback("quality-infrastructure-changed")
+    matrix = json.loads(inspect("show", base + ":scripts/quality/draft-test-impact.v2.json"))
+    raw = inspect("diff", "--raw", "--no-abbrev", "--no-renames", "--no-ext-diff",
+                  "--no-textconv", "-z", previous["merge"], current_merge, "--")
+    if not raw or not raw.endswith(b"\0"):
+        return fallback("missing-or-empty-diff")
+    entries = raw[:-1].split(b"\0")
+    if len(entries) % 2:
+        return fallback("malformed-diff")
+    changes = []
+    for offset in range(0, len(entries), 2):
+        meta = entries[offset].decode("ascii").split()
+        # Mode changes, symlinks, submodules, rename/delete/add and
+        # malformed or truncated records cannot qualify for selection.
+        if (len(meta) != 5 or meta[0] != ":100644" or meta[1] != "100644"
+                or not sha(meta[2]) or not sha(meta[3]) or meta[2] == meta[3]
+                or meta[4] != "M"):
+            return fallback("unsupported-change")
+        changes.append(("M", entries[offset + 1].decode("utf-8", errors="strict")))
+    plan = shadow_plan(changes, matrix)
+    plan.update({"referenceMerge": previous["merge"], "referenceTree": previous["tree"],
+                 "currentMerge": current_merge, "currentTree": current_tree,
+                 "base": base, "changedPaths": sorted(path for _, path in changes)})
+    return plan
+
+
+def cumulative_shadow_plan(event_name, event, current_merge, reference, read_git=git, effective=None):
     def fallback(reason):
         plan = shadow_plan(None, {})
         plan["reason"] = reason
@@ -413,34 +450,17 @@ def cumulative_shadow_plan(event_name, event, current_merge, reference, read_git
         if inspect("merge-base", reference["head"], base) != inspect("merge-base", after, base):
             return fallback("merge-base-changed")
 
-        # Compare actual trees, not a workflow path string supplied by the PR.
-        # Both endpoints must use the exact quality infrastructure from base.
-        trusted = inspect("ls-tree", "-z", base, "--", *TRUSTED_PATHS)
-        if (not trusted or trusted != inspect("ls-tree", "-z", reference["merge"], "--", *TRUSTED_PATHS)
-                or trusted != inspect("ls-tree", "-z", current_merge, "--", *TRUSTED_PATHS)):
-            return fallback("quality-infrastructure-changed")
-        matrix = json.loads(inspect("show", base + ":scripts/quality/draft-test-impact.v2.json"))
-        raw = inspect("diff", "--raw", "--no-abbrev", "--no-renames", "--no-ext-diff",
-                      "--no-textconv", "-z", reference["merge"], current_merge, "--")
-        if not raw or not raw.endswith(b"\0"):
-            return fallback("missing-or-empty-diff")
-        entries = raw[:-1].split(b"\0")
-        if len(entries) % 2:
-            return fallback("malformed-diff")
-        changes = []
-        for offset in range(0, len(entries), 2):
-            meta = entries[offset].decode("ascii").split()
-            # Mode changes, symlinks, submodules, rename/delete/add and
-            # malformed or truncated records cannot qualify for selection.
-            if (len(meta) != 5 or meta[0] != ":100644" or meta[1] != "100644"
-                    or not sha(meta[2]) or not sha(meta[3]) or meta[2] == meta[3]
-                    or meta[4] != "M"):
-                return fallback("unsupported-change")
-            changes.append(("M", entries[offset + 1].decode("utf-8", errors="strict")))
-        plan = shadow_plan(changes, matrix)
-        plan.update({"referenceMerge": reference["merge"], "referenceTree": reference["tree"],
-                     "currentMerge": current_merge, "currentTree": current_tree,
-                     "base": base, "changedPaths": sorted(path for _, path in changes)})
+        previous = reference if effective is None else effective
+        if effective is not None:
+            if (not all(sha(previous[key]) for key in ("head", "merge", "tree"))
+                    or previous["base"] != base or previous["head"] == after
+                    or parents(previous["merge"]) != [previous["merge"], base, previous["head"]]
+                    or tree(previous["merge"]) != previous["tree"]):
+                return fallback("effective-reference-identity-mismatch")
+            inspect("merge-base", "--is-ancestor", reference["head"], previous["head"])
+            inspect("merge-base", "--is-ancestor", previous["head"], before)
+        plan = merge_delta_plan(base, previous, current_merge, current_tree, inspect)
+        plan.update(fullReferenceMerge=reference["merge"], fullReferenceTree=reference["tree"])
         return plan
     except (KeyError, TypeError, AttributeError, OSError, ValueError, subprocess.SubprocessError):
         return fallback("reference-or-git-unavailable")
@@ -498,12 +518,70 @@ def compose_shadow_plan(event_name, event, current_merge, reference_id,
                 or current_id in ids or len(ids) != len(set(ids))):
             return shadow_full("invalid-history-inventory")
         reference = {key: proof[key] for key in REFERENCE_KEYS}
-        plan = cumulative_shadow_plan(event_name, event, current_merge, reference, read_git)
+        effective = proof.get("effectiveReference")
+        effective_id = reference_id
+        if effective is not None:
+            if (not isinstance(effective, dict)
+                    or set(effective) != {"runId", "base", "head", "merge", "tree", "profile"}
+                    or not positive_number(effective["runId"])
+                    or effective["runId"] != ids[-1] or effective["runId"] == reference_id
+                    or effective["profile"] not in (FULL, "groups")):
+                return shadow_full("invalid-effective-reference")
+            effective_id = effective["runId"]
+        elif ids[-1] != reference_id:
+            return shadow_full("missing-effective-reference")
+        plan = cumulative_shadow_plan(event_name, event, current_merge, reference, read_git,
+                                      effective=effective)
         plan.update(selectionAuthorized=False, referenceRunId=reference_id,
-                    currentRunId=current_id)
+                    effectiveReferenceRunId=effective_id, currentRunId=current_id)
         return plan
     except (KeyError, TypeError, AttributeError, OSError, ValueError, subprocess.SubprocessError):
         return shadow_full("shadow-composition-unavailable")
+
+
+def verify_selective_history(anchor, previous, proof, read_git=git):
+    """Recompute a completed selective run against the preceding covered tree."""
+    try:
+        if (anchor["profile"] != FULL or proof["profile"] != "groups"
+                or previous["profile"] not in (FULL, "groups")
+                or not all(positive_number(item["runId"]) for item in (anchor, previous, proof))
+                or proof["runId"] in (anchor["runId"], previous["runId"])):
+            return False
+        base = anchor["base"]
+        if previous["base"] != base or proof["base"] != base or not sha(base):
+            return False
+
+        def inspect(*args):
+            return read_git("--no-replace-objects", *args)
+
+        for item in (anchor, previous, proof):
+            if (not all(sha(item[key]) for key in ("head", "merge", "tree"))
+                    or inspect("rev-list", "--parents", "-n", "1", item["merge"]).decode("ascii").split()
+                       != [item["merge"], base, item["head"]]
+                    or inspect("rev-parse", item["merge"] + "^{tree}").decode("ascii").strip()
+                       != item["tree"]):
+                return False
+        inspect("merge-base", "--is-ancestor", anchor["head"], previous["head"])
+        inspect("merge-base", "--is-ancestor", previous["head"], proof["head"])
+        if previous["head"] == proof["head"]:
+            return False
+        computed = merge_delta_plan(base, previous, proof["merge"], proof["tree"], inspect)
+        recorded = proof["selectionPlan"]
+        if (computed["profile"] != "groups" or recorded["profile"] != "groups"
+                or recorded["mode"] != "shadow" or recorded["selectionAuthorized"] is not False
+                or recorded["referenceRunId"] != anchor["runId"]
+                or recorded["effectiveReferenceRunId"] != previous["runId"]
+                or recorded["currentRunId"] != proof["runId"]
+                or recorded["fullReferenceMerge"] != anchor["merge"]
+                or recorded["fullReferenceTree"] != anchor["tree"]
+                or proof["executedGroups"] != computed["groups"]):
+            return False
+        return all(recorded[key] == computed[key] for key in
+                   ("reason", "base", "referenceMerge", "referenceTree", "currentMerge",
+                    "currentTree", "changedPaths", "affectedPaths", "groups",
+                    "omittedGroups", "platformCandidates"))
+    except (KeyError, TypeError, AttributeError, OSError, ValueError, subprocess.SubprocessError):
+        return False
 
 
 def reviewed_adapter(base, read_git=git):
@@ -697,6 +775,57 @@ def cumulative_self_test():
         forced["pull_request"]["labels"] = [{"name": "ci:full"}]
         full(current_event=forced)
 
+        # A covered selective tree is not a new Full anchor.
+        budget_path = "tests/HaMi.Agentic.JobState.Probe/AutonomousCorrectionBudgetProbe.cs"
+        run("checkout", "-b", "composite", green)
+        write(budget_path, b"fixture baseline\n")
+        anchor_head = commit("composite full baseline")
+        anchor_merge = merge(base, anchor_head)
+        anchor_tree = run("rev-parse", "HEAD^{tree}").decode("ascii").strip()
+        anchor = dict(proof, runId=20, head=anchor_head, merge=anchor_merge, tree=anchor_tree)
+        run("checkout", "composite")
+        write(path, b"ledger selective\n")
+        first_head = commit("first selective")
+        first_merge = merge(base, first_head)
+        first_tree = run("rev-parse", "HEAD^{tree}").decode("ascii").strip()
+        first_event = copy.deepcopy(event)
+        first_event.update(before=anchor_head, after=first_head)
+        first_event["pull_request"]["head"]["sha"] = first_head
+        recorded = cumulative_shadow_plan("pull_request", first_event, first_merge,
+                                          {key: anchor[key] for key in REFERENCE_KEYS}, run)
+        recorded.update(selectionAuthorized=False, referenceRunId=20,
+                        effectiveReferenceRunId=20, currentRunId=21)
+        first_proof = {"runId": 21, "base": base, "head": first_head, "merge": first_merge,
+                       "tree": first_tree, "profile": "groups", "selectionPlan": recorded,
+                       "executedGroups": recorded["groups"]}
+        require(verify_selective_history(anchor, anchor, first_proof, run))
+        require(not verify_selective_history(anchor, anchor,
+                    dict(first_proof, executedGroups=["budget-rules"]), run))
+        require(not verify_selective_history(anchor, anchor,
+                    dict(first_proof, selectionPlan=dict(recorded, effectiveReferenceRunId=99)), run))
+        run("checkout", "composite")
+        write(budget_path, b"budget selective\n")
+        second_head = commit("second selective")
+        second_merge = merge(base, second_head)
+        second_event = copy.deepcopy(bound_event)
+        second_event.update(before=first_head, after=second_head)
+        second_event["pull_request"]["head"]["sha"] = second_head
+        effective = {key: first_proof[key] for key in
+                     ("runId", "base", "head", "merge", "tree", "profile")}
+        chained = dict(observation, **{key: anchor[key] for key in REFERENCE_KEYS})
+        chained.update(referenceRunId=20, currentRunId=22, currentHead=second_head,
+                       qualifiedRunIds=[20, 21], effectiveReference=effective)
+        second = compose_shadow_plan("pull_request", second_event, second_merge, 20, 22,
+                                     lambda *_: chained, run)
+        require(second["groups"] == ["budget-rules"] and second["changedPaths"] == [budget_path]
+                and second["referenceRunId"] == 20 and second["effectiveReferenceRunId"] == 21
+                and second["fullReferenceMerge"] == anchor_merge
+                and second["referenceMerge"] == first_merge)
+        require(compose_shadow_plan("pull_request", second_event, second_merge, 20, 22,
+                    lambda *_: dict(chained, effectiveReference=dict(effective, tree="a" * 40)), run)
+                ["profile"] == FULL)
+        run("checkout", "candidate")
+
         # The unknown path was changed in an earlier push, not the last one.
         # A last-push selector would only see the allowlisted C# path.
         run("checkout", "candidate")
@@ -721,6 +850,7 @@ def cumulative_self_test():
         full(current_event=later, merge_commit=merged)
     print("PASS: cumulative merge-tree diff, qualified reference and full fallback.")
     print("PASS: shadow composition, event binding and no selection authorization.")
+    print("PASS: full anchor retained, selective evidence replay and covered-tree advancement.")
 
 
 def valid_probe_groups(groups):
