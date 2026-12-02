@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Reflection;
 using HaMi.Agentic.Cli.Features.Development;
+using HaMi.Agentic.Verification;
 
 internal static class Program
 {
@@ -356,6 +357,12 @@ internal static class Program
             return 0;
         }
 
+        if (args.Length == 1 && args[0] == "--platform-additional-cases")
+        {
+            await RunPlatformContractAsync(additionalOnly: true);
+            return 0;
+        }
+
         if (args.Length == 1 && args[0] == "--list-groups")
         {
             foreach (string group in ProbeTestPlan.Groups)
@@ -387,6 +394,16 @@ internal static class Program
             await ProbeTestPlan.RunGroupAsync(ProbeTestPlan.BudgetRules, () =>
             {
                 AutonomousCorrectionBudgetProbe.Run();
+                return Task.CompletedTask;
+            });
+        }
+        if (ProbeTestPlan.Includes(selected, ProbeTestPlan.ApplicationStatus))
+        {
+            await ProbeTestPlan.RunGroupAsync(ProbeTestPlan.ApplicationStatus, () =>
+            {
+                StatusProjectionChecks.Verify();
+                StatusFormatterChecks.Verify();
+                Console.WriteLine("PASS: actual execution-status projection and formatter satisfy the reviewed application checks.");
                 return Task.CompletedTask;
             });
         }
@@ -424,13 +441,13 @@ internal static class Program
         return 0;
     }
 
-    private static async Task RunPlatformContractAsync()
+    private static async Task RunPlatformContractAsync(bool additionalOnly = false)
     {
         string platform = OperatingSystem.IsWindows() ? "windows"
             : OperatingSystem.IsLinux() ? "linux"
             : throw new PlatformNotSupportedException("Platform contract requires Windows or Linux.");
         var total = Stopwatch.StartNew();
-        Console.WriteLine("PLATFORM_START: " + platform);
+        Console.WriteLine((additionalOnly ? "PLATFORM_ADDITIONAL_START: " : "PLATFORM_START: ") + platform);
 
         await RunCaseAsync("private-storage", () =>
         {
@@ -442,12 +459,18 @@ internal static class Program
             TestPlatformChildEnvironment();
             return Task.CompletedTask;
         });
-        await RunCaseAsync("ownership-and-process-cleanup", RunOwnershipAsync);
-        await RunCaseAsync("native-journal-recovery", () => PersistenceBridgeProbe.RunAsync(
-            Prefix, Start, (root, expected) => ExpectProbeAsync(root, expected, "bridge-probe"),
-            ProbeTestPlan.JournalCore));
-
-        Console.WriteLine(FormattableString.Invariant($"PLATFORM_PASS: {platform}; elapsedMs={total.ElapsedMilliseconds}; cases=4"));
+        if (!additionalOnly)
+        {
+            await RunCaseAsync("ownership-and-process-cleanup", RunOwnershipAsync);
+            await RunCaseAsync("native-journal-recovery", () => PersistenceBridgeProbe.RunAsync(
+                Prefix, Start, (root, expected) => ExpectProbeAsync(root, expected, "bridge-probe"),
+                ProbeTestPlan.JournalCore));
+            Console.WriteLine(FormattableString.Invariant($"PLATFORM_PASS: {platform}; elapsedMs={total.ElapsedMilliseconds}; cases=4"));
+        }
+        else
+        {
+            Console.WriteLine(FormattableString.Invariant($"PLATFORM_ADDITIONAL_PASS: {platform}; elapsedMs={total.ElapsedMilliseconds}; cases=2"));
+        }
 
         static async Task RunCaseAsync(string name, Func<Task> run)
         {

@@ -4,6 +4,8 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/HaMi.Agentic.Cli/HaMi.Agentic.Cli.csproj" />
+    <Compile Include="../../samples/DevelopmentOrder/ExecutionStatus/StatusProjectionChecks.cs.txt" Link="Application/StatusProjectionChecks.cs" />
+    <Compile Include="../../samples/DevelopmentOrder/ExecutionStatus/StatusFormatterChecks.cs.txt" Link="Application/StatusFormatterChecks.cs" />
     <EmbeddedResource Include="../../samples/DevelopmentOrder/pair-order.json" LogicalName="HaMi.Probe.Order" />
     <EmbeddedResource Include="../../contracts/development/agent-pair.json" LogicalName="HaMi.Probe.PairContract" />
     <EmbeddedResource Include="../../contracts/development/sandbox-pair.json" LogicalName="HaMi.Probe.PairScope" />

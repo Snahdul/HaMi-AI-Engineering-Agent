@@ -173,6 +173,7 @@ jobs:
         run: dotnet run --project src/HaMi.Agentic.Cli/HaMi.Agentic.Cli.csproj --configuration Release --no-build -- development --repo . --agent-self-test
 
       - name: Verify exclusive developer job ownership across processes (offline)
+        id: probe-execution
         shell: bash
         env:
           DRAFT_PROBE_ELIGIBLE: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft == true && github.event.action == 'synchronize' && !contains(github.event.pull_request.labels.*.name, 'ci:full') }}
@@ -195,10 +196,24 @@ jobs:
               echo 'HAMI_SHADOW_FALLBACK=environment-identity-mismatch'
             fi
             dotnet run --project tests/HaMi.Agentic.JobState.Probe/HaMi.Agentic.JobState.Probe.csproj --configuration Release --no-build
+            echo "coverage=full" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Measure offline platform contract (shadow)
-        run: dotnet run --project tests/HaMi.Agentic.JobState.Probe/HaMi.Agentic.JobState.Probe.csproj --configuration Release --no-build -- --platform-contract-self-test
+        shell: bash
+        env:
+          PROBE_COVERAGE: ${{ steps.probe-execution.outputs.coverage }}
+        run: |
+          set -euo pipefail
+          if [[ "$PROBE_COVERAGE" == full ]]; then
+            # The successful immediately preceding Full probe on this runner
+            # already executed ownership and journal-core. Run the two other
+            # platform cases without claiming a standalone four-case pass.
+            dotnet run --project tests/HaMi.Agentic.JobState.Probe/HaMi.Agentic.JobState.Probe.csproj --configuration Release --no-build -- --platform-additional-cases
+            echo 'PLATFORM_COVERAGE: ownership and journal-core supplied by same-job Full probe'
+          else
+            dotnet run --project tests/HaMi.Agentic.JobState.Probe/HaMi.Agentic.JobState.Probe.csproj --configuration Release --no-build -- --platform-contract-self-test
+          fi
 
       - name: Verify production-verify CLI dispatch reaches reviewed contract gate (offline)
         shell: bash

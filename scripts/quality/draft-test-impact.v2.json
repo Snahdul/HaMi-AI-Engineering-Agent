@@ -3,6 +3,7 @@
   "groups": [
     "profile-contract",
     "budget-rules",
+    "application-status",
     "profile-abandonment",
     "selection-journal",
     "selection-pair",
@@ -51,6 +52,23 @@
         "budget",
         "admission",
         "ledger-fold"
+      ]
+    },
+    "application-status": {
+      "responsibilities": [
+        "application"
+      ],
+      "testKinds": [
+        "unit",
+        "component"
+      ],
+      "platform": "independent",
+      "concerns": [
+        "execution-status",
+        "status-projection",
+        "status-format",
+        "culture-invariance",
+        "reviewed-acceptance-checks"
       ]
     },
     "profile-abandonment": {
@@ -401,6 +419,40 @@
         "status-verifier"
       ],
       "reason": "Existing isolated verifier test entry point in Program; no production implementation change.",
+      "dependentPaths": []
+    },
+    "src/HaMi.Agentic.Cli/Features/Development/OrderExecutionStatusFormatter.cs": {
+      "groups": [
+        "application-status"
+      ],
+      "reason": "Actual #83 application formatter, directly exercised by the existing reviewed formatter checks linked into the probe. No journal/dispatch execution needed; build and other mandatory gates remain.",
+      "dependentPaths": []
+    },
+    "src/HaMi.Agentic.Cli/Features/Development/OrderExecutionStatus.cs": {
+      "groups": [
+        "application-status"
+      ],
+      "reason": "Actual #83 application projection; both reviewed projection and formatter checks exercise the compiled application. Formatting depends on the projected values.",
+      "dependentPaths": [
+        "src/HaMi.Agentic.Cli/Features/Development/OrderExecutionStatusFormatter.cs"
+      ]
+    },
+    "samples/DevelopmentOrder/execution-status-order.fixture.json": {
+      "groups": [
+        "status-authority",
+        "status-journal",
+        "status-verifier",
+        "status-execution",
+        "status-correction"
+      ],
+      "reason": "Exact fixture consumed by status authority, selection journal, verifier and execution/correction tests. Contract and specialist fixtures remain covered by mandatory CLI development self-test. Real verifier oracle assets and shared approval/store/dispatch code remain Full.",
+      "dependentPaths": []
+    },
+    "tests/HaMi.Agentic.JobState.Probe/SelectionPairProbe.cs": {
+      "groups": [
+        "selection-pair"
+      ],
+      "reason": "Test-only file contains the single existing SelfTestSelectionPairAsync entry point, called by selection-pair; no production implementation change.",
       "dependentPaths": []
     }
   }

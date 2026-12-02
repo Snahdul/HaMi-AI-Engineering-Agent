@@ -122,7 +122,7 @@ def self_test():
 # The matrix is deliberately small: shared/production/security paths, additions,
 # deletions, renames and unreviewed changes are full until reviewed explicitly.
 PROBE_GROUPS = (
-    "profile-contract", "budget-rules", "profile-abandonment",
+    "profile-contract", "budget-rules", "application-status", "profile-abandonment",
     "selection-journal", "selection-pair", "status-authority", "status-journal",
     "status-verifier", "status-execution", "status-correction", "ownership",
     "model-dispatch", "guest-capture",
@@ -346,6 +346,24 @@ def shadow_self_test():
             == ["selection-journal", "selection-pair"] + status_groups)
     require_full([("M", specialist), ("M", DEV + "DevelopmentJobStateStore.cs")])
     require_full([("M", specialist), ("M", DEV + "OrderAgentSelection.cs")])
+    projection = DEV + "OrderExecutionStatus.cs"
+    formatter = DEV + "OrderExecutionStatusFormatter.cs"
+    application = shadow_plan([("M", projection)], matrix)
+    require(application["groups"] == ["application-status"])
+    require(application["affectedPaths"] == sorted([projection, formatter]))
+    require(application["platformCandidates"] == {"linux": ["application-status"], "windows": []})
+    require(application["groupDimensions"]["application-status"]["responsibilities"] == ["application"])
+    require(shadow_plan([("M", formatter)], matrix)["groups"] == ["application-status"])
+    status_fixture = "samples/DevelopmentOrder/execution-status-order.fixture.json"
+    require(shadow_plan([("M", status_fixture)], matrix)["groups"] == status_groups)
+    require(shadow_plan([("M", projection), ("M", status_fixture)], matrix)["groups"]
+            == ["application-status"] + status_groups)
+    pair_fixture = "tests/HaMi.Agentic.JobState.Probe/SelectionPairProbe.cs"
+    require(shadow_plan([("M", pair_fixture)], matrix)["groups"] == ["selection-pair"])
+    # Independent verifier oracle and shared authority/storage are not narrowed.
+    require_full([("M", projection), ("M", "samples/DevelopmentOrder/ExecutionStatus/StatusProjectionChecks.cs.txt")])
+    require_full([("M", projection), ("M", "samples/DevelopmentOrder/ExecutionStatus/StatusFormatterChecks.cs.txt")])
+    require_full([("M", status_fixture), ("M", DEV + "OrderStatusAuthority.cs")])
     require(probe_group_output("budget-rules", "PROBE_START: budget-rules\n"
                                "PROBE_GROUP_START: budget-rules\n"
                                "PROBE_GROUP_PASS: budget-rules; elapsedMs=39\n"
