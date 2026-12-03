@@ -1,4 +1,4 @@
-# Starts the three already configured HaMi11 MCP tunnels on Windows.
+# Starts the four already configured HaMi11 MCP tunnels on Windows.
 [CmdletBinding()]
 param()
 
@@ -9,6 +9,7 @@ $profiles = @(
     @{ Name = 'hami11-filesystem'; Port = 8080 }
     @{ Name = 'hami11-worktrees'; Port = 8081 }
     @{ Name = 'hami11-git';        Port = 8082 }
+    @{ Name = 'hami11-verification'; Port = 8083 }
 )
 
 if (-not (Test-Path -LiteralPath $tunnel -PathType Leaf)) {

@@ -4,13 +4,14 @@ Stand: 03.12.2026. Betriebsanleitung für die native Windows-Anbindung des HaMi 
 
 ## Ziel und Architektur
 
-ChatGPT greift über den offiziellen OpenAI Secure MCP Tunnel auf HaMi11 zu. Drei getrennte lokale STDIO-Prozesse verwenden vorhandene MCP-Server. Keine zusätzliche VM, kein selbst entwickelter MCP-Server, kein Codex-Wechsel. VM211 bleibt unverändert. Die Health-Ports sind lokale Verwaltungsports (Loopback), keine öffentlichen MCP-Listener.
+ChatGPT greift über den offiziellen OpenAI Secure MCP Tunnel auf HaMi11 zu. Vier getrennte lokale STDIO-Prozesse verwenden zwei Filesystem-Instanzen, den vorhandenen Git-MCP und einen kleinen eigenen Verification-Adapter auf Basis des vorhandenen MCP-SDKs. Keine zusätzliche VM, kein allgemeiner Shell-MCP, kein Codex-Wechsel. VM211 bleibt unverändert. Die Health-Ports sind lokale Verwaltungsports (Loopback), keine öffentlichen MCP-Listener.
 
 | ChatGPT-Plugin / Tunnelname | Profil | Health-Port | Zugriff |
 |---|---|---:|---|
 | HaMi11 Filesystem / HaMi11-Filesystem | hami11-filesystem | 8080 | Worktrees und Sandbox, serverseitig read-only |
 | HaMi11 Worktrees / HaMi11-Worktrees | hami11-worktrees | 8081 | Worktrees lesen und schreiben |
 | HaMi11 Git / HaMi11-Git | hami11-git | 8082 | Git im derzeitigen Worktree issue86-development |
+| HaMi11 Verification / HaMi11-Verification | hami11-verification | 8083 | Lokal freigegebene, SHA-256-geprüfte PowerShell-Prüfskripte |
 
 ## Installierte Versionen
 
@@ -24,6 +25,8 @@ ChatGPT greift über den offiziellen OpenAI Secure MCP Tunnel auf HaMi11 zu. Dre
 | uv / uvx | 0.13.12 |
 | @modelcontextprotocol/server-filesystem | 2.4.1 |
 | mcp-server-git | 2026.11.27 |
+| MCP Python SDK / pywin32 (in Git-MCP-Umgebung) | 2.3.0 / 312 |
+| PowerShell | 7.6.10 |
 
 Git und Python waren bereits installiert. Node.js wurde mit dem offiziellen MSI aktualisiert, weil WinGet die vorhandene Installation nicht der Paket-ID zuordnen konnte. npm aus der Node-Installation wird direkt aufgerufen, da der normale npm-Aufruf noch Version 10.4.0 liefert.
 
@@ -112,6 +115,46 @@ foreach ($p in $profiles) {
 
 doctor prüft die Konfiguration, nicht die vollständige Authentifizierung oder die tatsächlichen MCP-Rechte. STDIO-Netzwerkprobe, OAuth-Metadaten und optionales Codex-Plugin dürfen SKIP melden; kein Codex-Plugin installieren.
 
+## 3a. Verification-Adapter (vierter Tunnel)
+
+Der Git-MCP und der Filesystem-MCP bieten keine begrenzte Skriptausführung. Dafür wird der kleine [Verification-Adapter](../scripts/hami-verification-server.py) verwendet. Die versionierte Quelle enthält die beim lokalen Funktionstest erforderliche Korrektur der Win32-Konstante FILE_FLAG_OPEN_REPARSE_POINT (0x00200000). Keine weitere Python-Installation erforderlich.
+
+**Vertrauensgrenze:** Adapter, Allowlist und freigegebene Skriptkopien liegen unter %LOCALAPPDATA%\HaMi\MCP\Verification, außerhalb der über MCP beschreibbaren Worktrees. Die Repository-Quelle ist nur eine Vorlage. Nur der lokale Owner darf die installierte Quelle und die Freigabeliste nach Prüfung ändern. Diese Trennung ist keine Windows-Benutzerisolation.
+
+Einmalige Installation aus dem Repository, lokal durch den Owner (nicht auf eine bereits eingerichtete Installation anwenden):
+
+~~~powershell
+$ErrorActionPreference = 'Stop'
+$root = "$env:LOCALAPPDATA\HaMi\MCP\Verification"
+if (Test-Path -LiteralPath $root) { throw 'Verification already installed' }
+New-Item -ItemType Directory -Path "$root\approved" -Force | Out-Null
+Copy-Item -LiteralPath .\scripts\hami-verification-server.py -Destination "$root\server.py"
+New-Item -ItemType File -Path "$root\approved-sha256.txt" | Out-Null
+~~~
+
+Installierte server.py vor dem Start lokal prüfen. Ein neues Prüfskript wird erst nach inhaltlicher Prüfung einschließlich seiner transitiven Abhängigkeiten durch den Owner lokal freigegeben: exakte Skriptbytes als approved\<kleingeschriebener SHA-256>.ps1 ablegen und den Hash als eigene Zeile in approved-sha256.txt aufnehmen. Keine Freigabe allein aufgrund eines vom Agenten gelieferten Hashs. Ein geändertes Skript benötigt eine neue Freigabe. Alte Freigaben können lokal aus der Allowlist entfernt werden.
+
+Nur ein Tool: run_approved_verification(sha256). Keine freien Skriptpfade, Befehle, Argumente oder Aufnahme neuer Hashs über MCP. Der Adapter vergleicht den Hash mit der Allowlist und dem Dateiinhalt; er hält während der Ausführung eine Windows-Dateisperre und verhindert parallele Aufrufe innerhalb seines Prozesses. Fester PowerShell-Pfad, kein Profil, nicht interaktiv, keine Shell-Interpolation. Rückgabe von Status, Exitcode sowie begrenztem stdout/stderr (je 16 KiB zurückgegebene Daten vor Dekodierung). Timeout: 120 s; keine automatischen Wiederholungen bei unklarem Ausgang.
+
+**Wichtig:** Das ist keine Betriebssystem-Sandbox. Die Kindprozesse laufen unter dem Windows-Benutzerkonto. Ein freigegebenes Skript darf keinen veränderbaren Code aus Worktrees ungeprüft nachladen oder ausführen. Die Freigabe eines Skripthashs schützt nicht seine Abhängigkeiten, das Benutzerkonto oder dessen Credential-Speicher. Die eingeschränkte Prozessumgebung gibt den Tunnel-Key nicht direkt weiter, verhindert aber keinen Zugriff auf lokal gespeicherte Credentials durch ausgeführten Code. Bei Timeout ist die Beendigung sämtlicher Kindprozesse nicht garantiert. Die bestehende MicroVM-Isolation für Kandidaten bleibt zwingend.
+
+Profil erstellen (der Tunnel HaMi11-Verification muss zuvor angelegt sein):
+
+~~~powershell
+$ErrorActionPreference = 'Stop'
+$tunnel = "$env:LOCALAPPDATA\HaMi\MCP\Tunnel\tunnel-client.exe"
+$root = "$env:LOCALAPPDATA\HaMi\MCP\Verification"
+$python = (Join-Path (uv tool dir) 'mcp-server-git\Scripts\python.exe').Replace('\', '/')
+$server = "$root\server.py".Replace('\', '/')
+$command = ('"{0}" -I "{1}"' -f $python, $server)
+$id = Read-Host 'Verification Tunnel-ID'
+& $tunnel init --sample sample_mcp_stdio_local --profile hami11-verification --tunnel-id $id --mcp-command $command --health-listen-addr 127.0.0.1:8083
+if ($LASTEXITCODE -ne 0) { throw 'init failed' }
+& $tunnel doctor --profile hami11-verification
+if ($LASTEXITCODE -ne 0) { throw 'doctor failed' }
+& $tunnel run --profile hami11-verification
+~~~
+
 ## 4. Täglicher Start
 
 Der versionierte Starter [scripts/hami-mcp.ps1](../scripts/hami-mcp.ps1) startet fehlende Tunnel in separaten Prozessen und prüft Profil-Dateien, vorhandene Prozesse und Portkonflikte. Er führt keine Git- oder Sandbox-Operationen aus. Der Startstatus ist kein Nachweis der tatsächlichen MCP-Verbindung.
@@ -139,24 +182,26 @@ hami-mcp.ps1
 
 Nach einer Änderung des versionierten Starters den Installationsblock erneut ausführen. Keine Änderung der Execution Policy erforderlich, sofern lokale Skripte bereits ausgeführt werden dürfen.
 
-Alternativ die drei Profile jeweils in einer eigenen PowerShell starten:
+Alternativ die vier Profile jeweils in einer eigenen PowerShell starten:
 
 ~~~powershell
 & "$env:LOCALAPPDATA\HaMi\MCP\Tunnel\tunnel-client.exe" run --profile hami11-filesystem
 & "$env:LOCALAPPDATA\HaMi\MCP\Tunnel\tunnel-client.exe" run --profile hami11-worktrees
 & "$env:LOCALAPPDATA\HaMi\MCP\Tunnel\tunnel-client.exe" run --profile hami11-git
+& "$env:LOCALAPPDATA\HaMi\MCP\Tunnel\tunnel-client.exe" run --profile hami11-verification
 ~~~
 
-Status: [Filesystem](http://127.0.0.1:8080/ui), [Worktrees](http://127.0.0.1:8081/ui), [Git](http://127.0.0.1:8082/ui). Health: live, Ready: ready, Main: enabled. Die Tunnel-Konsolen während der Nutzung geöffnet lassen; beenden mit Strg+C. Kein Windows-Dienst oder Autostart.
+Status: [Filesystem](http://127.0.0.1:8080/ui), [Worktrees](http://127.0.0.1:8081/ui), [Git](http://127.0.0.1:8082/ui), [Verification](http://127.0.0.1:8083/ui). Health: live, Ready: ready, Main: enabled. Die Tunnel-Konsolen während der Nutzung geöffnet lassen; beenden mit Strg+C. Kein Windows-Dienst oder Autostart.
 
 ## 5. ChatGPT-Plugins
 
-[Plugin-Katalog](https://chatgpt.com/plugins) öffnen, Plus / benutzerdefinierten MCP-Server hinzufügen, Name und Beschreibung eintragen, Verbindung Tunnel und den jeweiligen Tunnel wählen, Authentifizierung Keine, Sicherheitsbestätigung aktivieren, Plugin erstellen und verbinden. Tunnel muss dabei laufen. Die drei Plugins wurden bereits verbunden.
+[Plugin-Katalog](https://chatgpt.com/plugins) öffnen, Plus / benutzerdefinierten MCP-Server hinzufügen, Name und Beschreibung eintragen, Verbindung Tunnel und den jeweiligen Tunnel wählen, Authentifizierung Keine, Sicherheitsbestätigung aktivieren, Plugin erstellen und verbinden. Tunnel muss dabei laufen. Die vier Plugins wurden bereits verbunden.
 
 [Einstellungen / Plugins](https://chatgpt.com/#settings/Connectors):
 
 - HaMi11 Filesystem: serverseitig keine Schreibwerkzeuge; Tools mit geringem Risiko zulassen.
 - HaMi11 Worktrees und HaMi11 Git: **Tools mit reinem Lesezugriff zulassen** (Lesen ohne Nachfrage, vor Änderungen nachfragen).
+- HaMi11 Verification: **Tools mit geringem Risiko zulassen**. Freigegebenes Probe-Skript konnte damit ohne zusätzliche Bestätigung gestartet werden. Keine pauschale Freigabe anderer Aktionen; die lokale SHA-256-Allowlist ist die Ausführungsgrenze. Bei Blockierung nicht eigenmächtig Rechte erweitern.
 - Schreibfreigaben bleiben fachlich an das jeweilige Issue gebunden. Die Plugin-Einstellung ersetzt keine serverseitige Git-Schreibsperre. Keine produktiven Änderungen, Pushes oder Merges ohne die erforderliche Freigabe.
 
 ## 6. Abnahme und Grenzen
@@ -167,11 +212,12 @@ Am 03.12.2026 direkt aus ChatGPT nachgewiesen:
 - Schreibplugin: Testdatei außerhalb der eigentlichen Git-Worktrees erstellt, bearbeitet und unabhängig über den Lesetunnel verifiziert. Lesezugriff auf Sandbox über Schreibplugin verweigert; negativer Schreibtest nicht separat durchgeführt.
 - Git: Status, unstaged Diff und Log erfolgreich; Zugriff auf issue86-bootstrap-host verweigert. Verknüpfter Worktree funktioniert, obwohl Git-Metadaten außerhalb des Worktree-Roots liegen.
 - Plugin-Freigabeeinstellungen für Git und Worktrees direkt abgefragt und bestätigt. Praktische Bestätigung bei Git-Schreiboperationen steht noch aus.
-- Keine Projektdateien für die Abnahme geändert, keine Commits und keine erneuten Builds.
+- Verification: lokaler Selbsttest PASS nach Win32-Konstantenkorrektur; freigegebener Probe-Hash ae8d9d2e082dbaae09a5e8596aa3c1f22bb1eeccf8e756014db964cf05055a46 über MCP erfolgreich (Exitcode 0, stdout HAMI_VERIFICATION_PROBE_PASS, stderr leer). Nicht freigegebener Nullhash über MCP mit not_approved abgelehnt. Manipulationstest mit verändertem freigegebenem Skript noch offen.
+- Keine fachlichen Projektdateien für die MCP-Abnahme geändert, keine erneuten Builds.
 
 Testdatei: I:\git\HaMi\_agent-worktrees\hami-mcp-write-probe-20261203.txt. Kann manuell gelöscht werden; der Filesystem-MCP bietet keine Löschfunktion.
 
-Git ist auf den aktuell ausgewählten Worktree beschränkt. Bei Wechsel des Entwicklungsauftrags Profil gezielt anpassen und Tunnel neu starten. Kein beliebiges Shell-Tool und kein Git-Push-Tool vorhanden. Der Starter benötigt eine einmalige lokale Installation und praktische Ausführung; die drei Einzelstarts sind bereits nachgewiesen.
+Git ist auf den aktuell ausgewählten Worktree beschränkt. Bei Wechsel des Entwicklungsauftrags Profil gezielt anpassen und Tunnel neu starten. Kein beliebiges Shell-Tool und kein Git-Push-Tool vorhanden. Der Starter ist bereits lokal installiert; nach der Erweiterung auf vier Profile muss die installierte Kopie aktualisiert werden. Der Prozess-Erkennungstest der ersten drei Profile war erfolgreich. Der Kaltstart sowie die Erkennung aller vier Profile mit dem aktualisierten Starter stehen noch aus.
 
 ## 7. Entwicklungsfortsetzung
 

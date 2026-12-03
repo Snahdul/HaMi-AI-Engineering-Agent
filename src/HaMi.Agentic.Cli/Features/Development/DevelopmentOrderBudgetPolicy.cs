@@ -3,6 +3,11 @@ using System.Text.Json;
 
 namespace HaMi.Agentic.Cli.Features.Development;
 
+// Contract step allocations are ordered by the approved plan, not by reference step names.
+internal sealed record ContractStepLimits(string StepId, int Models, int Guests);
+internal sealed record ContractOperationLimits(int Models, int Guests, int Seconds,
+    IReadOnlyList<ContractStepLimits> Steps, int FinalGuests, int FinalVerificationSeconds, int SafetyReserveSeconds);
+
 // Reviewed pair-profile budget policy, not an instruction from the model
 // or Issue. The caller supplies independently trusted policy bytes/digest.
 internal sealed class DevelopmentOrderBudgetPolicy
@@ -102,6 +107,50 @@ internal sealed class DevelopmentOrderBudgetPolicy
                 && FinalVerificationSeconds == 420
                 && SafetyReserveSeconds == 150), "ORDER_IMPORTED_PREDECESSOR_POLICY");
         return result;
+    }
+
+    // Transitional projection of the existing reviewed policy into a contract-keyed
+    // allocation. The historical slots remain an outer ceiling until their callers
+    // are migrated. Never reinterpret the special import/selection/status policies.
+    internal ContractOperationLimits ResolveContract(DevelopmentOrder order)
+    {
+        OrderCheck.Require(!StatusProfile && !AgentSelectionEnabled && !order.ImportsAcceptedCalculator
+            && Defaults.S01Models > 0 && Defaults.S01Guests > 0 && Defaults.S02Models > 0 && Defaults.S02Guests > 0,
+            "ORDER_CONTRACT_BUDGET_PROFILE");
+        JsonElement root = order.Document;
+        bool explicitTotal = root.TryGetProperty("limits", out var total);
+        int models = explicitTotal ? Read(total, "modelCalls") : Defaults.Models;
+        int guests = explicitTotal ? Read(total, "sandboxRuns") : Defaults.Guests;
+        int seconds = explicitTotal ? Read(total, "elapsedSeconds") : Defaults.Seconds;
+        OrderCheck.Require(models > 0 && models <= Maximums.Models && guests > 0 && guests <= Maximums.Guests
+            && seconds > 0 && seconds <= Maximums.Seconds, "ORDER_CONTRACT_BUDGET_MAXIMUM");
+        OrderCheck.Require(seconds >= FinalVerificationSeconds, "ORDER_BUDGET_FINAL_TIME");
+
+        // Neither old positional allowance may be widened by assigning it to
+        // a different step. Until the policy format is migrated, use the smaller
+        // of the two independently reviewed slot limits for every step.
+        int defaultModels = Math.Min(Defaults.S01Models, Defaults.S02Models);
+        int defaultGuests = Math.Min(Defaults.S01Guests, Defaults.S02Guests);
+        int maximumModels = Math.Min(Maximums.S01Models, Maximums.S02Models);
+        int maximumGuests = Math.Min(Maximums.S01Guests, Maximums.S02Guests);
+        var steps = new List<ContractStepLimits>();
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        foreach (JsonElement step in root.GetProperty("steps").EnumerateArray())
+        {
+            string id = step.GetProperty("id").GetString()!;
+            int stepModels = Optional(step, "maxModelCalls", defaultModels);
+            int stepGuests = Optional(step, "maxSandboxRuns", defaultGuests);
+            OrderCheck.Require(ids.Add(id) && stepModels > 0 && stepModels <= maximumModels
+                && stepGuests > 0 && stepGuests <= maximumGuests, "ORDER_CONTRACT_BUDGET_STEP");
+            steps.Add(new(id, stepModels, stepGuests));
+        }
+        int finalGuests = Optional(root.GetProperty("finalVerification"), "maxSandboxRuns", Defaults.FinalGuests);
+        OrderCheck.Require(steps.Count > 0 && finalGuests == 1 && finalGuests <= Maximums.FinalGuests,
+            "ORDER_CONTRACT_BUDGET_FINAL");
+        OrderCheck.Require(steps.Sum(s => s.Models) <= models && steps.Sum(s => s.Guests) + finalGuests <= guests,
+            "ORDER_CONTRACT_BUDGET_TOTAL");
+        return new(models, guests, seconds, Array.AsReadOnly(steps.ToArray()), finalGuests,
+            FinalVerificationSeconds, SafetyReserveSeconds);
     }
 
     internal void ValidateEffective(OrderOperationLimits value)

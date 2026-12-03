@@ -34,7 +34,26 @@ internal sealed class DevelopmentOrder
     // path continues to parse only Pair plans until the live host is reviewed.
     internal static DevelopmentOrder ParseStatusIssueBody(ReadOnlySpan<byte> body) => ParseIssueBody(body, status: true);
 
-    private static DevelopmentOrder ParseIssueBody(ReadOnlySpan<byte> body, bool status)
+    internal sealed record ReviewedStepBinding(IReadOnlySet<string> Competencies,
+        IReadOnlySet<string> WritePaths, IReadOnlySet<string> BaselineInputs);
+
+    internal sealed record ReviewedBinding(string Repository, int IssueNumber, int Revision,
+        string Title, string BaseCommit, string ContractId,
+        IReadOnlyDictionary<string, ReviewedStepBinding> StepVerifiers, IReadOnlySet<string> FinalVerifiers);
+
+    private static readonly Lazy<DevelopmentOrderSchema> ContractSchema = new(LoadContractSchema);
+
+    internal static DevelopmentOrder ParseContractIssueBody(ReadOnlySpan<byte> body, ReviewedBinding binding)
+    {
+        if (binding is null)
+            throw new InvalidOperationException("ORDER_REVIEWED_BINDING");
+        return ParseCore(body, status: false, binding: binding);
+    }
+
+    private static DevelopmentOrder ParseIssueBody(ReadOnlySpan<byte> body, bool status) =>
+        ParseCore(body, status, binding: null);
+
+    private static DevelopmentOrder ParseCore(ReadOnlySpan<byte> body, bool status, ReviewedBinding? binding)
     {
         Require(body.Length is > 0 and <= 64 * 1024, "ORDER_BODY_SIZE");
         Require(!body.StartsWith(new byte[] { 0xef, 0xbb, 0xbf }), "ORDER_BODY_BOM");
@@ -58,14 +77,136 @@ internal sealed class DevelopmentOrder
         Require(Utf8.GetByteCount(plan) <= 32 * 1024, "ORDER_PLAN_SIZE");
 
         using JsonDocument json = JsonDocument.Parse(plan, new JsonDocumentOptions { MaxDepth = 16 });
-        ValidateJson(json.RootElement);
-        Require((status ? StatusSchema.Value : Schema.Value).Validate(json.RootElement), "ORDER_SCHEMA");
-        if (status)
-            ValidateStatusProfile(json.RootElement);
+        JsonElement root = json.RootElement;
+        ValidateJson(root);
+        if (binding is not null)
+        {
+            Require(ContractSchema.Value.Validate(root), "ORDER_SCHEMA");
+            OrderStepDependencies.Validate(root.GetProperty("steps"));
+            ValidateReviewedContract(root, binding);
+        }
         else
-            ValidateProfile(json.RootElement);
-        return new DevelopmentOrder(plan, json.RootElement.Clone());
+        {
+            Require((status ? StatusSchema.Value : Schema.Value).Validate(root), "ORDER_SCHEMA");
+            if (status)
+                ValidateStatusProfile(root);
+            else
+                ValidateProfile(root);
+        }
+        return new DevelopmentOrder(plan, root.Clone());
     }
+
+    private static DevelopmentOrderSchema LoadContractSchema()
+    {
+        // Use only the host-embedded, reviewed schema. Issue data cannot select a schema.
+        using Stream stream = typeof(DevelopmentOrder).Assembly.GetManifestResourceStream(SchemaResource)
+            ?? throw new InvalidOperationException("ORDER_SCHEMA_MISSING");
+        using var reader = new StreamReader(stream, Utf8);
+        JsonNode node = JsonNode.Parse(reader.ReadToEnd())
+            ?? throw new InvalidOperationException("ORDER_SCHEMA_MISSING");
+        JsonObject properties = node["properties"]!.AsObject();
+        properties["repository"] = new JsonObject
+        {
+            ["type"] = "string", ["minLength"] = 1, ["maxLength"] = 200
+        };
+        properties["contractId"] = new JsonObject
+        {
+            ["type"] = "string", ["pattern"] = "^[a-z][a-z0-9-]{0,63}$"
+        };
+        JsonObject steps = properties["steps"]!.AsObject();
+        steps["minItems"] = 1;
+        steps["maxItems"] = 4;
+        properties.Remove("acceptedPredecessor");
+        return DevelopmentOrderSchema.Parse(node.ToJsonString());
+    }
+
+    private static void ValidateReviewedContract(JsonElement root, ReviewedBinding binding)
+    {
+        Require(Text(root, "repository") == binding.Repository, "ORDER_REPOSITORY");
+        Require(Number(root, "issueNumber") == binding.IssueNumber, "ORDER_ISSUE_NUMBER");
+        Require(Number(root, "revision") == binding.Revision, "ORDER_REVISION");
+        Require(Text(root, "title") == binding.Title, "ORDER_TITLE");
+        Require(Text(root, "baseCommit") == binding.BaseCommit, "ORDER_BASE_COMMIT");
+        Require(Text(root, "contractId") == binding.ContractId, "ORDER_CONTRACT_ID");
+
+        JsonElement[] steps = root.GetProperty("steps").EnumerateArray().ToArray();
+        JsonElement final = root.GetProperty("finalVerification");
+        RequireDistinct(root.GetProperty("decisions").EnumerateArray().Select(x => Text(x, "id")),
+            "ORDER_DECISION_IDS");
+        RequireDistinct(steps.Append(final).SelectMany(s => s.GetProperty("criteria").EnumerateArray()
+            .Select(x => Text(x, "id"))), "ORDER_CRITERION_IDS");
+
+        int explicitModelBudget = 0;
+        int explicitSandboxBudget = 0;
+        foreach (JsonElement step in steps)
+        {
+            string verifier = Text(step, "verifier");
+            // Do not inherit the comparer of a supplied dictionary or set.
+            ReviewedStepBinding? reviewedStep = binding.StepVerifiers
+                .Where(entry => string.Equals(entry.Key, verifier, StringComparison.Ordinal))
+                .Select(entry => entry.Value).SingleOrDefault();
+            if (reviewedStep is null)
+                throw new InvalidOperationException("ORDER_VERIFIER");
+
+            Require(StringSetEqual(Strings(step, "competencies"), reviewedStep.Competencies), "ORDER_COMPETENCIES");
+            string[] paths = Strings(step, "allowedWritePaths");
+            Require(StringSetEqual(paths, reviewedStep.WritePaths), "ORDER_SCOPE");
+            Require(UnsafePathFree(paths), "ORDER_SCOPE_PATH");
+            Require(StringSetEqual(BaselineInputIds(step), reviewedStep.BaselineInputs), "ORDER_BASELINE_INPUTS");
+
+            if (step.TryGetProperty("maxModelCalls", out JsonElement models))
+            {
+                int count = models.GetInt32();
+                Require(count > 0, "ORDER_BUDGET");
+                explicitModelBudget += count;
+            }
+            if (step.TryGetProperty("maxSandboxRuns", out JsonElement guests))
+            {
+                int count = guests.GetInt32();
+                Require(count > 0, "ORDER_BUDGET");
+                explicitSandboxBudget += count;
+            }
+        }
+
+        string finalVerifier = Text(final, "verifier");
+        Require(binding.FinalVerifiers.Any(v => string.Equals(v, finalVerifier, StringComparison.Ordinal)),
+            "ORDER_FINAL_VERIFIER");
+        if (final.TryGetProperty("maxSandboxRuns", out JsonElement finalGuests))
+            explicitSandboxBudget += finalGuests.GetInt32();
+
+        // Missing reservations are resolved only at approval. Known reservations
+        // must never already exceed the stated total, even if others are missing.
+        if (root.TryGetProperty("limits", out JsonElement limits))
+        {
+            Require(explicitModelBudget <= Number(limits, "modelCalls"), "ORDER_BUDGET");
+            Require(explicitSandboxBudget <= Number(limits, "sandboxRuns"), "ORDER_BUDGET");
+        }
+    }
+
+    private static IReadOnlySet<string> BaselineInputIds(JsonElement step)
+    {
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        foreach (JsonElement input in step.GetProperty("inputs").EnumerateArray())
+        {
+            if (Text(input, "source") == "baseline")
+                ids.Add(Text(input, "id"));
+        }
+        return ids;
+    }
+
+    private static bool UnsafePathFree(IEnumerable<string> paths)
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string path in paths)
+        {
+            if (!DevelopmentContract.IsAllowedSourcePath(path) || !seen.Add(path))
+                return false;
+        }
+        return true;
+    }
+
+    private static bool StringSetEqual(IEnumerable<string> actual, IReadOnlySet<string> expected) =>
+        new HashSet<string>(actual, StringComparer.Ordinal).SetEquals(expected);
 
     private static DevelopmentOrderSchema LoadSchema(bool status)
     {

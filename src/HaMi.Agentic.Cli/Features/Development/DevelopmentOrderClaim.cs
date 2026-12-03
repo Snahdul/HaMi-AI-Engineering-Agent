@@ -102,6 +102,65 @@ internal sealed record DevelopmentOrderArchive(
     }
 }
 
+// A contract claim identifies the job and its exact approval archive.
+internal sealed record ContractOrderClaim(
+    int SchemaVersion, string JobId, string Repository, int IssueNumber, string ContractHash, string ArchiveHash)
+{
+    internal const int Version = 3;
+
+    internal static (byte[] Claim, byte[] Archive) Create(
+        string jobId, DevelopmentOrderApproval.AuthorizedContractObservation authorization)
+    {
+        byte[] archive = ContractOrderArchive.From(authorization, authorization.Approval.ObservedAt).Serialize();
+        return (Describe(jobId, authorization, DevelopmentJobState.Hash(archive)).Serialize(), archive);
+    }
+
+    // Reentry requires an independently known job and a fresh host authorization.
+    // The historical timestamp is reused only to reconstruct the exact archive.
+    internal static ContractOrderClaim RequireCurrent(
+        string jobId, byte[] claimBytes, byte[] archiveBytes,
+        DevelopmentOrderApproval.AuthorizedContractObservation authorization)
+    {
+        var claim = OrderStorageJson.Decode<ContractOrderClaim>(claimBytes, DevelopmentJobState.MaxBytes);
+        var expected = Describe(jobId, authorization, DevelopmentJobState.Hash(archiveBytes));
+        OrderCheck.Require(claim == expected, "ORDER_CONTRACT_CLAIM_BINDING");
+
+        var archive = OrderStorageJson.Decode<ContractOrderArchive>(archiveBytes, DevelopmentOrderArchive.MaxBytes);
+        var approval = authorization.Approval;
+        OrderCheck.Require(archive.ObservedAt >= approval.Comment.UpdatedAt
+            && archive.ObservedAt <= approval.ObservedAt, "ORDER_CONTRACT_ARCHIVE_TIME");
+        byte[] expectedArchive = ContractOrderArchive.From(authorization, archive.ObservedAt).Serialize();
+        OrderCheck.Require(archiveBytes.AsSpan().SequenceEqual(expectedArchive), "ORDER_CONTRACT_ARCHIVE_BINDING");
+        return claim;
+    }
+
+    private static ContractOrderClaim Describe(string jobId,
+        DevelopmentOrderApproval.AuthorizedContractObservation authorization, string archiveHash)
+    {
+        OrderCheck.Require(jobId is { Length: 32 } && jobId.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f'),
+            "ORDER_CONTRACT_CLAIM_JOB");
+        var plan = authorization.Approval.Order.Document;
+        return new(Version, jobId, plan.GetProperty("repository").GetString()!,
+            plan.GetProperty("issueNumber").GetInt32(), authorization.ContractHash, archiveHash);
+    }
+
+    private byte[] Serialize() => OrderStorageJson.Encode(this, DevelopmentJobState.MaxBytes);
+}
+
+internal sealed record ContractOrderArchive(
+    int SchemaVersion, long IssueId, string ContractHash, string ScopeHash, DateTimeOffset ObservedAt,
+    OrderCommentObservation Comment, string Plan, string BudgetPolicy, ContractOperationLimits EffectiveLimits,
+    DevelopmentOrderApproval.ContractExecutionAssets Assets)
+{
+    internal static ContractOrderArchive From(
+        DevelopmentOrderApproval.AuthorizedContractObservation authorization, DateTimeOffset observedAt) =>
+        new(ContractOrderClaim.Version, authorization.Approval.IssueId, authorization.ContractHash,
+            authorization.ScopeHash, observedAt, authorization.Approval.Comment, authorization.Approval.Order.Plan,
+            authorization.Policy.Source, authorization.EffectiveLimits, authorization.Assets);
+
+    internal byte[] Serialize() => OrderStorageJson.Encode(this, DevelopmentOrderArchive.MaxBytes);
+}
+
 // Private, host-produced storage format. Canonical re-encoding rejects
 // duplicate, missing, reordered and unknown fields as well as alternate
 // encodings. No schema or caller-controlled type resolution.

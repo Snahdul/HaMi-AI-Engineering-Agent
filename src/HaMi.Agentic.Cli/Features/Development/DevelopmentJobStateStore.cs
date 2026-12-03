@@ -16,6 +16,19 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
 
     internal Lease AcquireOrder(int issue) => AcquireCore(issue, orderClaim: true);
 
+    internal Lease AcquireContractOrder(string jobId,
+        DevelopmentOrderApproval.AuthorizedContractObservation authorization, bool create)
+    {
+        JsonElement plan = authorization.Approval.Order.Document;
+        OrderCheck.Require(plan.GetProperty("repository").GetString() == GitHubIssueGateway.Repository,
+            "ORDER_CONTRACT_STORAGE_REPOSITORY");
+        return AcquireCore(plan.GetProperty("issueNumber").GetInt32(), orderClaim: true,
+            contract: new(jobId, authorization, create));
+    }
+
+    internal sealed record ContractAcquisition(string JobId,
+        DevelopmentOrderApproval.AuthorizedContractObservation Authorization, bool Create);
+
     // One account-scoped coordinator for cooperating reserved runners, not
     // a daemon-wide security boundary. Do not select a lock by job or path.
     internal FileStream AcquireSandboxBackend() =>
@@ -66,7 +79,7 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
         }
     }
 
-    private Lease AcquireCore(int issue, bool orderClaim)
+    private Lease AcquireCore(int issue, bool orderClaim, ContractAcquisition? contract = null)
     {
         if (issue <= 0)
             throw new InvalidOperationException("Recovery issue identity rejected.");
@@ -75,7 +88,7 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
         // One canonical repository is supported by this vertical slice.
         // The key deliberately excludes checkout, base, task and results path.
         string prefix = Path.Combine(root, "issue-" + issue.ToString(CultureInfo.InvariantCulture));
-        return new Lease(prefix, issue, validatePrivateEntry, orderClaim, validateNativeRollback);
+        return new Lease(prefix, issue, validatePrivateEntry, orderClaim, validateNativeRollback, contract);
     }
 
     // Narrow read-only registry gate for the isolated real acceptance.
@@ -278,7 +291,18 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
             validatePrivateEntry?.Invoke(path, false);
             byte[] bytes = ReadClaimBytes(path);
             using var document = JsonDocument.Parse(bytes, new JsonDocumentOptions { MaxDepth = 8 });
-            if (document.RootElement.GetProperty("schemaVersion").GetInt32() == DevelopmentOrderClaim.Version)
+            int version = document.RootElement.GetProperty("schemaVersion").GetInt32();
+            if (version == ContractOrderClaim.Version)
+            {
+                var claim = OrderStorageJson.Decode<ContractOrderClaim>(bytes, DevelopmentJobState.MaxBytes);
+                OrderCheck.Require(claim.IssueNumber == issue && claim.Repository == GitHubIssueGateway.Repository,
+                    "ORDER_CONTRACT_CLAIM_BINDING");
+                if (claim.JobId == jobId)
+                    throw new InvalidOperationException("Contract order requires contract recovery.");
+                continue;
+            }
+
+            if (version == DevelopmentOrderClaim.Version)
             {
                 DevelopmentOrderClaim order = DevelopmentOrderClaim.Parse(bytes, issue);
                 if (order.JobId == jobId)
@@ -499,6 +523,7 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
         private OrderOperationReservation? freshSelectionReservation;
         private OrderOperationReservation? freshStatusReservation;
         private readonly bool orderClaim;
+        private readonly bool contractClaim;
         private byte[]? legacyClaim;
         private readonly int issue;
         private readonly Action<string, bool>? validatePrivateEntry;
@@ -506,10 +531,11 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
         private bool disposed;
 
         internal Lease(string prefix, int issue, Action<string, bool>? validatePrivateEntry, bool orderClaim,
-            Action<string>? validateNativeRollback)
+            Action<string>? validateNativeRollback, ContractAcquisition? contract)
         {
             this.validateNativeRollback = validateNativeRollback;
             this.orderClaim = orderClaim;
+            contractClaim = contract is not null;
             this.issue = issue;
             this.validatePrivateEntry = validatePrivateEntry;
             statePath = prefix + ".json";
@@ -538,7 +564,13 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
                     throw new InvalidOperationException("Uncommitted recovery state requires reconciliation.");
                 if (RegularFileExists(legacyPath))
                     throw new InvalidOperationException("Previous non-recoverable issue execution requires reconciliation.");
-                if (orderClaim)
+                if (contract is not null)
+                {
+                    if (contract.Create)
+                        ClaimContractOrder(contract);
+                    CurrentContractOrder = ReadContractOrder(contract.JobId, contract.Authorization);
+                }
+                else if (orderClaim)
                 {
                     CurrentOrder = ReadOrder();
                     if (CurrentOrder is not null)
@@ -562,6 +594,43 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
 
         internal DevelopmentJobState? Current { get; private set; }
         internal DevelopmentOrderClaim? CurrentOrder { get; private set; }
+        internal ContractOrderClaim? CurrentContractOrder { get; }
+
+        internal ContractOrderClaim RequireCurrentContractOrder(
+            DevelopmentOrderApproval.AuthorizedContractObservation authorization)
+        {
+            CheckOpen();
+            var current = CurrentContractOrder
+                ?? throw new InvalidOperationException("ORDER_CONTRACT_CLAIM_MISSING");
+            var observed = ReadContractOrder(current.JobId, authorization);
+            OrderCheck.Require(observed == current, "ORDER_CONTRACT_CLAIM_CHANGED");
+            return observed;
+        }
+
+        private ContractOrderClaim ReadContractOrder(string jobId,
+            DevelopmentOrderApproval.AuthorizedContractObservation authorization)
+        {
+            OrderCheck.Require(RegularFileExists(statePath) && RegularFileExists(approvalPath),
+                "ORDER_CONTRACT_CLAIM_INCOMPLETE");
+            validatePrivateEntry?.Invoke(statePath, false);
+            validatePrivateEntry?.Invoke(approvalPath, false);
+            byte[] archive = DevelopmentJobEvidence.ReadBoundedFile(approvalPath, DevelopmentOrderArchive.MaxBytes);
+            var claim = ContractOrderClaim.RequireCurrent(jobId, ReadClaimBytes(statePath), archive, authorization);
+            OrderCheck.Require(claim.IssueNumber == issue && claim.Repository == GitHubIssueGateway.Repository,
+                "ORDER_CONTRACT_CLAIM_BINDING");
+            return claim;
+        }
+
+        private void ClaimContractOrder(ContractAcquisition contract)
+        {
+            OrderCheck.Require(!RegularFileExists(statePath) && !RegularFileExists(approvalPath)
+                && !JournalFilesExist(), "ORDER_CONTRACT_STORAGE_EXISTS");
+            var (claim, archive) = ContractOrderClaim.Create(contract.JobId, contract.Authorization);
+            // Publish the claim first so an interruption blocks reuse of this issue.
+            WriteNew(nextPath, claim);
+            File.Move(nextPath, statePath, overwrite: false);
+            WriteNew(approvalPath, archive);
+        }
 
         private DevelopmentOrderClaim? ReadOrder()
         {
@@ -621,7 +690,7 @@ internal sealed class DevelopmentJobStateStore(string trustedRoot,
         internal void ClaimOrder(string jobId, DevelopmentOrderApproval approval)
         {
             CheckOpen();
-            if (!orderClaim || CurrentOrder is not null || ReadOrder() is not null
+            if (!orderClaim || contractClaim || CurrentOrder is not null || ReadOrder() is not null
                 || RegularFileExists(legacyPath) || RegularFileExists(approvalPath)
                 || RegularFileExists(nextPath) || JournalFilesExist() || approval.Binding.IssueNumber != issue)
                 throw new InvalidOperationException("Existing order claim cannot be replaced.");

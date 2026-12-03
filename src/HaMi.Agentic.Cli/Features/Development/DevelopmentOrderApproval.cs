@@ -72,30 +72,102 @@ internal sealed class DevelopmentOrderApproval
         return restored;
     }
 
-    private static DevelopmentOrderApproval ObserveCore(OrderIssueObservation issue, OrderReviewedProfile profile,
-        DevelopmentOrderBudgetPolicy budgetPolicy, OrderStatusAuthority? status)
+    // Read-only approval evidence. No budget resolution, claim or runtime capability.
+    internal sealed record ApprovedContractObservation(DevelopmentOrder Order, long IssueId,
+        long OwnerId, string OwnerLogin, DateTimeOffset ObservedAt, OrderCommentObservation Comment);
+
+    internal static ApprovedContractObservation ObserveContract(OrderIssueObservation issue,
+        DevelopmentOrder.ReviewedBinding binding, long reviewedIssueId, long ownerId, string ownerLogin)
     {
-        OrderCheck.Require(issue.Repository == profile.Repository && issue.IssueId > 0
-            && issue.Number > 0 && profile.OwnerId > 0 && OrderCheck.Text(profile.OwnerLogin, 100)
-            && issue.AuthorId == profile.OwnerId && issue.AuthorLogin == profile.OwnerLogin
+        ArgumentNullException.ThrowIfNull(binding);
+        RequireIssueAuthority(issue, binding.Repository, ownerId, ownerLogin);
+        OrderCheck.Require(reviewedIssueId > 0 && issue.IssueId == reviewedIssueId
+            && issue.Number == binding.IssueNumber && issue.Title == binding.Title
+            && OrderCheck.Commit(binding.BaseCommit), "ORDER_OBSERVATION_BINDING");
+        DevelopmentOrder order = DevelopmentOrder.ParseContractIssueBody(issue.Body, binding);
+        OrderCommentObservation latest = RequireApproval(issue, order, ownerId, ownerLogin, binding.BaseCommit);
+        return new(order, issue.IssueId, ownerId, ownerLogin, issue.ObservedAt, latest);
+    }
+
+    // Pins are supplied by reviewed host configuration, never by the issue or model.
+    // The host must inspect actual assets independently before supplying observedAssets.
+    internal sealed record ContractExecutionAssets(string BaseTree, string CatalogHash,
+        string VerifierHash, string BaselineManifestHash);
+    internal sealed record ReviewedContractExecution(DevelopmentOrder.ReviewedBinding Binding,
+        long IssueId, long OwnerId, string OwnerLogin, string PlanHash, string PolicyHash,
+        ContractExecutionAssets Assets);
+    internal sealed record AuthorizedContractObservation(ApprovedContractObservation Approval,
+        string ScopeHash, string ContractHash, DevelopmentOrderBudgetPolicy Policy,
+        ContractOperationLimits EffectiveLimits, ContractExecutionAssets Assets);
+
+    // Produces the identity and allocation for the future claim/ledger binding.
+    // No dispatch, file access or bypass of reservation/approval checks occurs here.
+    internal static AuthorizedContractObservation AuthorizeContract(OrderIssueObservation issue,
+        ReviewedContractExecution reviewed, DevelopmentOrderBudgetPolicy policy, ContractExecutionAssets observedAssets)
+    {
+        ArgumentNullException.ThrowIfNull(reviewed);
+        ArgumentNullException.ThrowIfNull(policy);
+        OrderCheck.Require(OrderCheck.Hash(reviewed.PlanHash), "ORDER_CONTRACT_PLAN_BINDING");
+        OrderCheck.Require(OrderCheck.Hash(reviewed.PolicyHash) && policy.Sha256 == reviewed.PolicyHash,
+            "ORDER_CONTRACT_POLICY_BINDING");
+        var assets = reviewed.Assets;
+        OrderCheck.Require(assets is not null && OrderCheck.Commit(assets.BaseTree)
+            && OrderCheck.Hash(assets.CatalogHash) && OrderCheck.Hash(assets.VerifierHash)
+            && OrderCheck.Hash(assets.BaselineManifestHash) && assets == observedAssets,
+            "ORDER_CONTRACT_ASSET_BINDING");
+
+        ApprovedContractObservation approved = ObserveContract(issue, reviewed.Binding, reviewed.IssueId,
+            reviewed.OwnerId, reviewed.OwnerLogin);
+        OrderCheck.Require(approved.Order.Sha256 == reviewed.PlanHash, "ORDER_CONTRACT_PLAN_BINDING");
+        ContractOperationLimits limits = policy.ResolveContract(approved.Order);
+        JsonElement plan = approved.Order.Document;
+        string scopeHash = DevelopmentJobState.Hash(OrderStorageJson.Encode(new
+        {
+            Version = 1,
+            Steps = plan.GetProperty("steps").EnumerateArray().Select(step => new
+            {
+                Id = step.GetProperty("id").GetString(),
+                Competencies = step.GetProperty("competencies"),
+                Paths = step.GetProperty("allowedWritePaths"),
+                Inputs = step.GetProperty("inputs"),
+                Outputs = step.GetProperty("outputs"),
+                Verifier = step.GetProperty("verifier").GetString()
+            }).ToArray(),
+            FinalVerifier = plan.GetProperty("finalVerification").GetProperty("verifier").GetString()
+        }, DevelopmentJobState.MaxBytes));
+        string contractHash = DevelopmentJobState.Hash(OrderStorageJson.Encode(new
+        {
+            Version = 1,
+            reviewed.Binding.Repository,
+            reviewed.IssueId,
+            reviewed.Binding.IssueNumber,
+            reviewed.Binding.Revision,
+            reviewed.OwnerId,
+            reviewed.OwnerLogin,
+            reviewed.Binding.BaseCommit,
+            reviewed.Binding.ContractId,
+            reviewed.PlanHash,
+            ScopeHash = scopeHash,
+            reviewed.PolicyHash,
+            Assets = observedAssets,
+            Limits = limits
+        }, DevelopmentJobState.MaxBytes));
+        return new(approved, scopeHash, contractHash, policy, limits, observedAssets);
+    }
+
+    private static void RequireIssueAuthority(OrderIssueObservation issue, string repository,
+        long ownerId, string ownerLogin)
+    {
+        OrderCheck.Require(issue.Repository == repository && issue.IssueId > 0
+            && issue.Number > 0 && ownerId > 0 && OrderCheck.Text(ownerLogin, 100)
+            && issue.AuthorId == ownerId && issue.AuthorLogin == ownerLogin
             && issue.IsOpen && issue.IsActive && issue.ObservedAt != default, "ORDER_ISSUE_AUTHORITY");
-        OrderCheck.Require(OrderCheck.Commit(profile.BaseCommit) && OrderCheck.Hash(profile.ContractHash)
-            && OrderCheck.Hash(profile.ScopeHash) && OrderCheck.Hash(profile.PolicyHash)
-            && OrderCheck.Hash(profile.CalculatorBaselineHash) && OrderCheck.Hash(profile.FormatterBaselineHash),
-            "ORDER_REVIEW_PROFILE");
+    }
 
-        OrderCheck.Require(budgetPolicy.Sha256 == profile.PolicyHash, "ORDER_BUDGET_POLICY_BINDING");
-        DevelopmentOrder order = status is null ? DevelopmentOrder.ParseIssueBody(issue.Body)
-            : DevelopmentOrder.ParseStatusIssueBody(issue.Body);
-        status?.RequireObservation(issue, order);
-        OrderOperationLimits effectiveLimits = budgetPolicy.Resolve(order);
-        JsonElement plan = order.Document;
-        int revision = plan.GetProperty("revision").GetInt32();
-        OrderCheck.Require(plan.GetProperty("repository").GetString() == issue.Repository
-            && plan.GetProperty("issueNumber").GetInt32() == issue.Number
-            && plan.GetProperty("title").GetString() == issue.Title
-            && plan.GetProperty("baseCommit").GetString() == profile.BaseCommit, "ORDER_OBSERVATION_BINDING");
-
+    private static OrderCommentObservation RequireApproval(OrderIssueObservation issue, DevelopmentOrder order,
+        long approvedOwnerId, string approvedOwnerLogin, string baseCommit)
+    {
+        int revision = order.Document.GetProperty("revision").GetInt32();
         OrderCheck.Require(issue.CompleteHistory && issue.Comments.Length <= 256, "ORDER_APPROVAL_HISTORY");
         var ids = new HashSet<long>();
         var decisions = new List<OrderCommentObservation>();
@@ -105,8 +177,8 @@ internal sealed class DevelopmentOrderApproval
                 && OrderCheck.Text(comment.AuthorLogin, 100) && comment.Body.Length <= 64 * 1024
                 && comment.CreatedAt != default && comment.CreatedAt <= comment.UpdatedAt
                 && comment.UpdatedAt <= issue.ObservedAt, "ORDER_COMMENT_OBSERVATION");
-            bool ownerId = comment.AuthorId == profile.OwnerId;
-            bool ownerLogin = comment.AuthorLogin == profile.OwnerLogin;
+            bool ownerId = comment.AuthorId == approvedOwnerId;
+            bool ownerLogin = comment.AuthorLogin == approvedOwnerLogin;
             OrderCheck.Require(ownerId == ownerLogin, "ORDER_COMMENT_AUTHORITY");
             if (!ownerId)
                 continue;
@@ -131,8 +203,33 @@ internal sealed class DevelopmentOrderApproval
         OrderCheck.Require(decisions.Count > 0
             && decisions.Select(c => c.CreatedAt).Distinct().Count() == decisions.Count, "ORDER_APPROVAL_AMBIGUOUS");
         OrderCommentObservation latest = decisions.OrderBy(c => c.CreatedAt).Last();
-        string expected = FormattableString.Invariant($"HaMi-Order-Approval: v1 {revision} {order.Sha256} {profile.BaseCommit}");
+        string expected = FormattableString.Invariant($"HaMi-Order-Approval: v1 {revision} {order.Sha256} {baseCommit}");
         OrderCheck.Require(latest.Body == expected, "ORDER_APPROVAL_STALE_OR_REVOKED");
+        return latest;
+    }
+
+    private static DevelopmentOrderApproval ObserveCore(OrderIssueObservation issue, OrderReviewedProfile profile,
+        DevelopmentOrderBudgetPolicy budgetPolicy, OrderStatusAuthority? status)
+    {
+        RequireIssueAuthority(issue, profile.Repository, profile.OwnerId, profile.OwnerLogin);
+        OrderCheck.Require(OrderCheck.Commit(profile.BaseCommit) && OrderCheck.Hash(profile.ContractHash)
+            && OrderCheck.Hash(profile.ScopeHash) && OrderCheck.Hash(profile.PolicyHash)
+            && OrderCheck.Hash(profile.CalculatorBaselineHash) && OrderCheck.Hash(profile.FormatterBaselineHash),
+            "ORDER_REVIEW_PROFILE");
+
+        OrderCheck.Require(budgetPolicy.Sha256 == profile.PolicyHash, "ORDER_BUDGET_POLICY_BINDING");
+        DevelopmentOrder order = status is null ? DevelopmentOrder.ParseIssueBody(issue.Body)
+            : DevelopmentOrder.ParseStatusIssueBody(issue.Body);
+        status?.RequireObservation(issue, order);
+        OrderOperationLimits effectiveLimits = budgetPolicy.Resolve(order);
+        JsonElement plan = order.Document;
+        int revision = plan.GetProperty("revision").GetInt32();
+        OrderCheck.Require(plan.GetProperty("repository").GetString() == issue.Repository
+            && plan.GetProperty("issueNumber").GetInt32() == issue.Number
+            && plan.GetProperty("title").GetString() == issue.Title
+            && plan.GetProperty("baseCommit").GetString() == profile.BaseCommit, "ORDER_OBSERVATION_BINDING");
+
+        OrderCommentObservation latest = RequireApproval(issue, order, profile.OwnerId, profile.OwnerLogin, profile.BaseCommit);
 
         return new DevelopmentOrderApproval(order, new OrderBinding(issue.Repository, issue.IssueId, issue.Number,
             revision, order.Sha256, profile.BaseCommit, latest.Id, profile.OwnerId, profile.OwnerLogin,
