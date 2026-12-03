@@ -1,0 +1,173 @@
+namespace HaMi.Agentic.Cli.Features.Development;
+
+// V3 journal identity, persisted by the trusted host before replay.
+// Neither this identity nor a selected obligation authorizes an effect.
+internal sealed record ContractWorkflowBinding(string JobId, string ContractHash, string ArchiveHash)
+{
+    internal static ContractWorkflowBinding From(ContractOrderClaim claim) =>
+        new(claim.JobId, claim.ContractHash, claim.ArchiveHash);
+}
+
+internal enum ContractWorkflowAction
+{
+    GenerateStep,
+    VerifyStep,
+    AcceptStep,
+    VerifyFinal,
+    AcceptOrder,
+    InspectCompletedOrder,
+    ReconcilePending,
+    AwaitBudgetExtension,
+    ReviewRejectedModel,
+    ReviewFailedVerification
+}
+
+internal sealed record ContractWorkflowDecision(ContractWorkflowAction Action, string? StepId);
+
+internal enum ContractWorkflowEventKind
+{
+    ModelReserved,
+    ModelGenerated,
+    ModelRejected,
+    GuestReserved,
+    GuestPassed,
+    GuestFailed,
+    StepAccepted,
+    OrderAccepted,
+    BudgetStopped
+}
+
+// Sequence is the journal event position, not the operation-reservation sequence.
+// EvidenceHash identifies a protected host observation; it is not evidence itself.
+internal sealed record ContractWorkflowEvent(int Sequence, ContractWorkflowEventKind Kind,
+    string? StepId, string? EvidenceHash = null);
+
+// Pure projection of the contract and the ordered, bound journal history.
+// Call only with a claim revalidated under the exclusive lease and events
+// replayed by the trusted journal host. Evidence observation, budget admission,
+// fresh reservation ACK and dispatch remain separate mandatory host gates.
+// Correction/extension transitions are deliberately not inferred from failures.
+internal static class ContractOrderWorkflow
+{
+    internal static ContractWorkflowDecision Select(ContractOrderClaim claim,
+        DevelopmentOrderApproval.AuthorizedContractObservation authorization,
+        ContractWorkflowBinding journalBinding, IReadOnlyList<ContractWorkflowEvent> history)
+    {
+        var plan = authorization.Approval.Order.Document;
+        OrderCheck.Require(claim.SchemaVersion == ContractOrderClaim.Version
+            && claim.ContractHash == authorization.ContractHash
+            && claim.Repository == plan.GetProperty("repository").GetString()
+            && claim.IssueNumber == plan.GetProperty("issueNumber").GetInt32()
+            && OrderCheck.Hash(claim.ArchiveHash)
+            && journalBinding == ContractWorkflowBinding.From(claim), "ORDER_CONTRACT_WORKFLOW_BINDING");
+
+        var steps = plan.GetProperty("steps").EnumerateArray().Select(step =>
+            (Id: step.GetProperty("id").GetString()!,
+             Dependencies: step.GetProperty("dependsOn").EnumerateArray().Select(d => d.GetString()!).ToArray()))
+            .ToArray();
+        var limits = authorization.EffectiveLimits;
+        OrderCheck.Require(steps.Length > 0 && limits.Steps.Select(s => s.StepId)
+            .SequenceEqual(steps.Select(s => s.Id), StringComparer.Ordinal), "ORDER_CONTRACT_WORKFLOW_LIMIT_BINDING");
+
+        var accepted = new HashSet<string>(StringComparer.Ordinal);
+        ContractWorkflowDecision Next()
+        {
+            foreach (var step in steps)
+            {
+                if (accepted.Contains(step.Id))
+                    continue;
+                OrderCheck.Require(step.Dependencies.All(accepted.Contains), "ORDER_CONTRACT_WORKFLOW_DEPENDENCY");
+                return new(ContractWorkflowAction.GenerateStep, step.Id);
+            }
+            return new(ContractWorkflowAction.VerifyFinal, null);
+        }
+
+        ContractWorkflowDecision decision = Next();
+        ContractWorkflowEventKind? pending = null;
+        string? guestEvidence = null;
+        int models = 0, guests = 0, finalGuests = 0, sequence = 0;
+        var modelCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+        var guestCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (ContractWorkflowEvent entry in history)
+        {
+            OrderCheck.Require(entry.Sequence == checked(++sequence)
+                && string.Equals(entry.StepId, decision.StepId, StringComparison.Ordinal),
+                "ORDER_CONTRACT_WORKFLOW_HISTORY");
+
+            switch (entry.Kind)
+            {
+                case ContractWorkflowEventKind.ModelReserved:
+                    OrderCheck.Require(decision.Action == ContractWorkflowAction.GenerateStep
+                        && entry.EvidenceHash is null && pending is null, "ORDER_CONTRACT_WORKFLOW_TRANSITION");
+                    string modelStep = entry.StepId ?? throw new InvalidOperationException("ORDER_CONTRACT_WORKFLOW_HISTORY");
+                    int modelCount = modelCounts.GetValueOrDefault(modelStep) + 1;
+                    OrderCheck.Require(++models <= limits.Models && modelCount <=
+                        limits.Steps.Single(s => s.StepId == modelStep).Models, "ORDER_CONTRACT_WORKFLOW_BUDGET");
+                    modelCounts[modelStep] = modelCount;
+                    pending = entry.Kind;
+                    decision = new(ContractWorkflowAction.ReconcilePending, modelStep);
+                    break;
+                case ContractWorkflowEventKind.ModelGenerated:
+                case ContractWorkflowEventKind.ModelRejected:
+                    OrderCheck.Require(pending == ContractWorkflowEventKind.ModelReserved
+                        && OrderCheck.Hash(entry.EvidenceHash), "ORDER_CONTRACT_WORKFLOW_TRANSITION");
+                    pending = null;
+                    decision = new(entry.Kind == ContractWorkflowEventKind.ModelGenerated
+                        ? ContractWorkflowAction.VerifyStep : ContractWorkflowAction.ReviewRejectedModel, entry.StepId);
+                    break;
+                case ContractWorkflowEventKind.GuestReserved:
+                    OrderCheck.Require(decision.Action is ContractWorkflowAction.VerifyStep or ContractWorkflowAction.VerifyFinal
+                        && entry.EvidenceHash is null && pending is null, "ORDER_CONTRACT_WORKFLOW_TRANSITION");
+                    OrderCheck.Require(++guests <= limits.Guests, "ORDER_CONTRACT_WORKFLOW_BUDGET");
+                    if (entry.StepId is { } guestStep)
+                    {
+                        int guestCount = guestCounts.GetValueOrDefault(guestStep) + 1;
+                        OrderCheck.Require(guestCount <= limits.Steps.Single(s => s.StepId == guestStep).Guests,
+                            "ORDER_CONTRACT_WORKFLOW_BUDGET");
+                        guestCounts[guestStep] = guestCount;
+                    }
+                    else
+                        OrderCheck.Require(++finalGuests <= limits.FinalGuests, "ORDER_CONTRACT_WORKFLOW_BUDGET");
+                    pending = entry.Kind;
+                    decision = new(ContractWorkflowAction.ReconcilePending, entry.StepId);
+                    break;
+                case ContractWorkflowEventKind.GuestPassed:
+                case ContractWorkflowEventKind.GuestFailed:
+                    OrderCheck.Require(pending == ContractWorkflowEventKind.GuestReserved
+                        && OrderCheck.Hash(entry.EvidenceHash), "ORDER_CONTRACT_WORKFLOW_TRANSITION");
+                    pending = null;
+                    guestEvidence = entry.Kind == ContractWorkflowEventKind.GuestPassed ? entry.EvidenceHash : null;
+                    decision = new(entry.Kind == ContractWorkflowEventKind.GuestFailed
+                        ? ContractWorkflowAction.ReviewFailedVerification
+                        : entry.StepId is null ? ContractWorkflowAction.AcceptOrder : ContractWorkflowAction.AcceptStep,
+                        entry.StepId);
+                    break;
+                case ContractWorkflowEventKind.StepAccepted:
+                    OrderCheck.Require(decision.Action == ContractWorkflowAction.AcceptStep
+                        && OrderCheck.Hash(entry.EvidenceHash) && entry.EvidenceHash == guestEvidence,
+                        "ORDER_CONTRACT_WORKFLOW_TRANSITION");
+                    string acceptedStep = entry.StepId ?? throw new InvalidOperationException("ORDER_CONTRACT_WORKFLOW_HISTORY");
+                    OrderCheck.Require(accepted.Add(acceptedStep), "ORDER_CONTRACT_WORKFLOW_TRANSITION");
+                    guestEvidence = null;
+                    decision = Next();
+                    break;
+                case ContractWorkflowEventKind.OrderAccepted:
+                    OrderCheck.Require(decision.Action == ContractWorkflowAction.AcceptOrder
+                        && OrderCheck.Hash(entry.EvidenceHash) && entry.EvidenceHash == guestEvidence
+                        && accepted.Count == steps.Length, "ORDER_CONTRACT_WORKFLOW_TRANSITION");
+                    decision = new(ContractWorkflowAction.InspectCompletedOrder, null);
+                    break;
+                case ContractWorkflowEventKind.BudgetStopped:
+                    OrderCheck.Require(pending is null && OrderCheck.Hash(entry.EvidenceHash)
+                        && decision.Action is (ContractWorkflowAction.GenerateStep
+                            or ContractWorkflowAction.VerifyStep or ContractWorkflowAction.VerifyFinal),
+                        "ORDER_CONTRACT_WORKFLOW_TRANSITION");
+                    decision = new(ContractWorkflowAction.AwaitBudgetExtension, entry.StepId);
+                    break;
+                default:
+                    throw new InvalidOperationException("ORDER_CONTRACT_WORKFLOW_TRANSITION");
+            }
+        }
+        return decision;
+    }
+}

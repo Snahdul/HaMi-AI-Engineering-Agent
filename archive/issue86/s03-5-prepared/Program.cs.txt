@@ -1,0 +1,195 @@
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Security.Cryptography;
+using HaMi.Agentic.Cli.Features.Development;
+using Binding = HaMi.Agentic.Cli.Features.Development.DevelopmentOrder.ReviewedBinding;
+using StepBinding = HaMi.Agentic.Cli.Features.Development.DevelopmentOrder.ReviewedStepBinding;
+
+const string repo = "reviewed-owner/reviewed-repo";
+const string sha = "1234567890123456789012345678901234567890";
+const string p1 = "src/HaMi.Agentic.Cli/Alpha.cs";
+const string p2 = "src/HaMi.Agentic.Cli/Beta.cs";
+const string p3 = "src/HaMi.Agentic.Cli/Gamma.cs";
+const string stdout = "HaMi contract workflow passed";
+int passed = 0;
+HashSet<string> Set(params string[] values) => new(values, StringComparer.OrdinalIgnoreCase);
+Binding Reviewed(int issue = 912, int revision = 2, string title = "New reviewed order", string contract = "reviewed-alpha") => new(repo, issue, revision, title, sha, contract,
+    new Dictionary<string, StepBinding>(StringComparer.OrdinalIgnoreCase)
+    {
+        ["verify-alpha"] = new(Set("csharp"), Set(p1), Set("alpha-baseline")),
+        ["verify-beta"] = new(Set("csharp", "domain-logic"), Set(p2), Set("beta-baseline")),
+        ["verify-gamma"] = new(Set("csharp"), Set(p3), Set("gamma-baseline")),
+        ["verify-unsafe"] = new(Set("csharp"), Set("src/HaMi.Agentic.Cli/../Escape.cs"), Set("alpha-baseline")),
+        ["verify-alias"] = new(Set("csharp"), new HashSet<string>(StringComparer.Ordinal) {p1, "src/HaMi.Agentic.Cli/alpha.cs"}, Set("alpha-baseline"))
+    }, Set("verify-final"));
+JsonArray A(params string[] values) => new(values.Select(s => (JsonNode?)JsonValue.Create(s)).ToArray());
+JsonObject Input(string source, string id, string? stepId) => new() { ["source"] = source, ["id"] = id, ["stepId"] = stepId };
+JsonArray Criteria(string id) => new(new JsonObject { ["id"] = id, ["text"] = "Independent criterion" });
+JsonObject Step(string id, string verifier, string path, string baseline, string output, string criterion, string[] capabilities, string? dep = null, string? input = null)
+{
+    var inputs = new JsonArray(Input("baseline", baseline, null));
+    if (dep != null) inputs.Add(Input("step", input!, dep));
+    return new() { ["id"] = id, ["objective"] = "Implement the reviewed change", ["dependsOn"] = dep == null ? A() : A(dep), ["competencies"] = A(capabilities), ["inputs"] = inputs, ["outputs"] = A(output), ["allowedWritePaths"] = A(path), ["verifier"] = verifier, ["criteria"] = Criteria(criterion), ["maxModelCalls"] = 1, ["maxSandboxRuns"] = 1 };
+}
+JsonObject Plan(Binding binding, bool multi = false)
+{
+    var steps = new JsonArray(Step("S17", "verify-alpha", p1, "alpha-baseline", "alpha-source", "C11", ["csharp"]));
+    if (multi)
+    {
+        steps.Add(Step("S04", "verify-beta", p2, "beta-baseline", "beta-source", "C23", ["csharp", "domain-logic"], "S17", "alpha-source"));
+        steps.Add(Step("S98", "verify-gamma", p3, "gamma-baseline", "gamma-source", "C45", ["csharp"], "S04", "beta-source"));
+    }
+    return new() { ["schemaVersion"] = 1, ["repository"] = binding.Repository, ["issueNumber"] = binding.IssueNumber, ["revision"] = binding.Revision, ["title"] = binding.Title, ["baseCommit"] = binding.BaseCommit, ["contractId"] = binding.ContractId, ["goal"] = "Actual reviewed development", ["context"] = new JsonArray(new JsonObject { ["reference"] = "ref", ["description"] = "reviewed context" }), ["decisions"] = new JsonArray(new JsonObject { ["id"] = "decision-x", ["decision"] = "Use existing capability", ["rationale"] = "Avoid new infrastructure", ["alternatives"] = A("none") }), ["steps"] = steps, ["finalVerification"] = new JsonObject { ["verifier"] = "verify-final", ["criteria"] = Criteria("C99"), ["maxSandboxRuns"] = 1 }, ["limits"] = new JsonObject { ["modelCalls"] = multi ? 3 : 1, ["sandboxRuns"] = multi ? 4 : 2, ["elapsedSeconds"] = 300 } };
+}
+byte[] Body(JsonObject plan) => Encoding.UTF8.GetBytes("Heading\r\n```hami-order-json\r\n" + plan.ToJsonString() + "\r\n```\r\n");
+
+void Check(string name, Action action)
+{
+    try { action(); passed++; }
+    catch (Exception ex) { throw new InvalidOperationException("S03_CHECK: " + name, ex); }
+}
+void Require(bool condition) { if (!condition) throw new InvalidOperationException("assertion"); }
+void Reject(string name, string expected, Action action) => Check(name, () =>
+{
+    try { action(); }
+    catch (InvalidOperationException ex) when (ex.Message == expected) { return; }
+    throw new Exception("Expected rejection: " + expected);
+});
+const long ownerId = 51;
+const long issueId = 123456;
+const string ownerLogin = "reviewed-owner";
+var now = new DateTimeOffset(2026, 12, 3, 10, 0, 0, TimeSpan.Zero);
+OrderIssueObservation Issue(Binding binding, bool multi = false)
+{
+    return IssueForPlan(binding, Plan(binding, multi));
+}
+OrderIssueObservation IssueForPlan(Binding binding, JsonObject plan)
+{
+    string hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(plan.ToJsonString() + "\n")));
+    string marker = FormattableString.Invariant($"HaMi-Order-Approval: v1 {binding.Revision} {hash} {binding.BaseCommit}");
+    return new(binding.Repository, issueId, binding.IssueNumber, binding.Title, ownerId, ownerLogin,
+        true, true, Body(plan), now, true,
+        [new(10, ownerId, ownerLogin, marker, now.AddMinutes(-2), now.AddMinutes(-2))]);
+}
+
+const string policySource = """
+{"version":2,"defaults":{"modelCalls":4,"sandboxRuns":3,"elapsedSeconds":600,"s01ModelCalls":2,"s01SandboxRuns":1,"s02ModelCalls":2,"s02SandboxRuns":1,"finalSandboxRuns":1},"maximums":{"modelCalls":4,"sandboxRuns":5,"elapsedSeconds":1800,"s01ModelCalls":2,"s01SandboxRuns":2,"s02ModelCalls":2,"s02SandboxRuns":2,"finalSandboxRuns":1},"finalVerificationSeconds":120,"safetyReserveSeconds":150}
+""";
+DevelopmentOrderBudgetPolicy MakePolicy(string source = policySource) => DevelopmentOrderBudgetPolicy.Parse(Encoding.UTF8.GetBytes(source));
+string Digest(string text) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
+var assets = new DevelopmentOrderApproval.ContractExecutionAssets(sha, Digest("catalog"), Digest("verifiers"), Digest("baseline manifest"));
+var policy = MakePolicy();
+var b = Reviewed();
+var one = Issue(b);
+var other = Reviewed(217, 7, "Another reviewed order", "another-contract");
+var multi = Issue(other, true);
+DevelopmentOrderApproval.ReviewedContractExecution Review(OrderIssueObservation issue, Binding binding, DevelopmentOrderBudgetPolicy reviewedPolicy) =>
+    new(binding, issueId, ownerId, ownerLogin, issue.Comments[0].Body.Split(' ')[3], reviewedPolicy.Sha256, assets);
+DevelopmentOrderApproval.AuthorizedContractObservation Authorize(OrderIssueObservation issue, Binding binding, DevelopmentOrderBudgetPolicy? selected = null)
+{
+    var current = selected ?? policy;
+    return DevelopmentOrderApproval.AuthorizeContract(issue, Review(issue,binding,current), current, assets);
+}
+
+const string job = "1234567890abcdef1234567890abcdef";
+const string otherJob = "abcdef1234567890abcdef1234567890";
+var approved = Authorize(one, b);
+var multiApproved = Authorize(multi, other);
+ContractOrderClaim Claim(DevelopmentOrderApproval.AuthorizedContractObservation auth, string id = job)
+{
+    var bytes = ContractOrderClaim.Create(id, auth);
+    return ContractOrderClaim.RequireCurrent(id, bytes.Claim, bytes.Archive, auth);
+}
+var claim = Claim(approved);
+var multiClaim = Claim(multiApproved, otherJob);
+var identity = ContractWorkflowBinding.From(claim);
+var multiIdentity = ContractWorkflowBinding.From(multiClaim);
+string model = Digest("candidate evidence");
+string guest = Digest("independent guest evidence");
+string terminal = Digest("final guest evidence");
+string stop = Digest("budget stop evidence");
+ContractWorkflowEvent[] Events(params (ContractWorkflowEventKind Kind, string? Step, string? Evidence)[] input) =>
+    input.Select((item, index) => new ContractWorkflowEvent(index + 1, item.Kind, item.Step, item.Evidence)).ToArray();
+ContractWorkflowEvent[] Append(ContractWorkflowEvent[] prefix, params (ContractWorkflowEventKind Kind, string? Step, string? Evidence)[] input) =>
+    [.. prefix, .. input.Select((item, index) => new ContractWorkflowEvent(prefix.Length + index + 1, item.Kind, item.Step, item.Evidence))];
+ContractWorkflowEvent[] Complete(ContractWorkflowEvent[] prefix, string step) => Append(prefix,
+    (ContractWorkflowEventKind.ModelReserved, step, null),
+    (ContractWorkflowEventKind.ModelGenerated, step, model),
+    (ContractWorkflowEventKind.GuestReserved, step, null),
+    (ContractWorkflowEventKind.GuestPassed, step, guest),
+    (ContractWorkflowEventKind.StepAccepted, step, guest));
+ContractWorkflowDecision Select(ContractWorkflowEvent[] events) =>
+    ContractOrderWorkflow.Select(claim, approved, identity, events);
+ContractWorkflowDecision SelectMulti(ContractWorkflowEvent[] events) =>
+    ContractOrderWorkflow.Select(multiClaim, multiApproved, multiIdentity, events);
+void Expect(ContractWorkflowDecision actual, ContractWorkflowAction action, string? step = null) =>
+    Require(actual == new ContractWorkflowDecision(action, step));
+
+var modelPending = Events((ContractWorkflowEventKind.ModelReserved, "S17", null));
+var generated = Append(modelPending, (ContractWorkflowEventKind.ModelGenerated, "S17", model));
+var guestPending = Append(generated, (ContractWorkflowEventKind.GuestReserved, "S17", null));
+var verified = Append(guestPending, (ContractWorkflowEventKind.GuestPassed, "S17", guest));
+var accepted = Complete([], "S17");
+var finalPending = Append(accepted, (ContractWorkflowEventKind.GuestReserved, null, null));
+var finalPassed = Append(finalPending, (ContractWorkflowEventKind.GuestPassed, null, terminal));
+var finalAccepted = Append(finalPassed, (ContractWorkflowEventKind.OrderAccepted, null, terminal));
+
+Check("one step begins with approved non-reference id", () => Expect(Select([]), ContractWorkflowAction.GenerateStep, "S17"));
+Check("model reservation is never redispatched", () => Expect(Select(modelPending), ContractWorkflowAction.ReconcilePending, "S17"));
+Check("successful generation requires verification", () => Expect(Select(generated), ContractWorkflowAction.VerifyStep, "S17"));
+Check("pending verification is never redispatched", () => Expect(Select(guestPending), ContractWorkflowAction.ReconcilePending, "S17"));
+Check("passed verification still requires independent acceptance", () => Expect(Select(verified), ContractWorkflowAction.AcceptStep, "S17"));
+Check("all accepted steps lead to final", () => Expect(Select(accepted), ContractWorkflowAction.VerifyFinal));
+Check("final reservation reconciles before any acceptance", () => Expect(Select(finalPending), ContractWorkflowAction.ReconcilePending));
+Check("final pass needs explicit acceptance", () => Expect(Select(finalPassed), ContractWorkflowAction.AcceptOrder));
+Check("terminal accepted is inspection only", () => Expect(Select(finalAccepted), ContractWorkflowAction.InspectCompletedOrder));
+Check("multi plan follows dependencies not lexical or historical ids", () => {
+    var first = Complete([], "S17");
+    var second = Complete(first, "S04");
+    var third = Complete(second, "S98");
+    Expect(SelectMulti([]), ContractWorkflowAction.GenerateStep, "S17");
+    Expect(SelectMulti(first), ContractWorkflowAction.GenerateStep, "S04");
+    Expect(SelectMulti(second), ContractWorkflowAction.GenerateStep, "S98");
+    Expect(SelectMulti(third), ContractWorkflowAction.VerifyFinal);
+});
+Check("model rejection is review not auto retry", () =>
+    Expect(Select(Append(modelPending, (ContractWorkflowEventKind.ModelRejected, "S17", model))), ContractWorkflowAction.ReviewRejectedModel, "S17"));
+Check("guest failure is review not auto acceptance", () =>
+    Expect(Select(Append(guestPending, (ContractWorkflowEventKind.GuestFailed, "S17", guest))), ContractWorkflowAction.ReviewFailedVerification, "S17"));
+Check("final failure is review", () =>
+    Expect(Select(Append(finalPending, (ContractWorkflowEventKind.GuestFailed, null, terminal))), ContractWorkflowAction.ReviewFailedVerification));
+Check("durable budget stop blocks next operation", () =>
+    Expect(Select(Events((ContractWorkflowEventKind.BudgetStopped, "S17", stop))), ContractWorkflowAction.AwaitBudgetExtension, "S17"));
+Reject("another claim journal", "ORDER_CONTRACT_WORKFLOW_BINDING", () =>
+    ContractOrderWorkflow.Select(claim, approved, multiIdentity, []));
+Reject("another authorized plan", "ORDER_CONTRACT_WORKFLOW_BINDING", () =>
+    ContractOrderWorkflow.Select(claim, multiApproved, identity, []));
+Reject("changed archive identity", "ORDER_CONTRACT_WORKFLOW_BINDING", () =>
+    ContractOrderWorkflow.Select(claim, approved, identity with { ArchiveHash = stop }, []));
+Reject("unready dependent step", "ORDER_CONTRACT_WORKFLOW_HISTORY", () =>
+    SelectMulti(Events((ContractWorkflowEventKind.ModelReserved, "S04", null))));
+Reject("ordinal step identity", "ORDER_CONTRACT_WORKFLOW_HISTORY", () =>
+    Select(Events((ContractWorkflowEventKind.ModelReserved, "s17", null))));
+Reject("journal sequence gap", "ORDER_CONTRACT_WORKFLOW_HISTORY", () =>
+    Select([modelPending[0] with { Sequence = 2 }]));
+Reject("unreserved completion", "ORDER_CONTRACT_WORKFLOW_TRANSITION", () =>
+    Select(Events((ContractWorkflowEventKind.ModelGenerated, "S17", model))));
+Reject("guest before generation", "ORDER_CONTRACT_WORKFLOW_TRANSITION", () =>
+    Select(Events((ContractWorkflowEventKind.GuestReserved, "S17", null))));
+Reject("budget stop cannot hide unknown effect", "ORDER_CONTRACT_WORKFLOW_TRANSITION", () =>
+    Select(Append(modelPending, (ContractWorkflowEventKind.BudgetStopped, "S17", stop))));
+Reject("acceptance without verified guest", "ORDER_CONTRACT_WORKFLOW_TRANSITION", () =>
+    Select(Append(generated, (ContractWorkflowEventKind.StepAccepted, "S17", guest))));
+Reject("acceptance evidence not correlated", "ORDER_CONTRACT_WORKFLOW_TRANSITION", () =>
+    Select(Append(verified, (ContractWorkflowEventKind.StepAccepted, "S17", model))));
+Reject("accepted predecessor cannot run again", "ORDER_CONTRACT_WORKFLOW_HISTORY", () =>
+    SelectMulti(Append(accepted, (ContractWorkflowEventKind.ModelReserved, "S17", null))));
+Reject("final before accepted steps", "ORDER_CONTRACT_WORKFLOW_HISTORY", () =>
+    Select(Events((ContractWorkflowEventKind.GuestReserved, null, null))));
+Reject("final result without correlated guest", "ORDER_CONTRACT_WORKFLOW_TRANSITION", () =>
+    Select(Append(finalPassed, (ContractWorkflowEventKind.OrderAccepted, null, guest))));
+Reject("terminal cannot restart", "ORDER_CONTRACT_WORKFLOW_TRANSITION", () =>
+    Select(Append(finalAccepted, (ContractWorkflowEventKind.GuestReserved, null, null))));
+Require(passed == 29);
+Console.WriteLine(stdout);
