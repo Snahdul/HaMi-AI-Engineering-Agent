@@ -1,5 +1,21 @@
 # HaMi AI Engineering Agent
 
+## Projektstatus – 3. Dezember 2026
+
+**Die aktive Weiterentwicklung dieses Prototyps wurde zugunsten einer grundlegend neu konzipierten Nachfolgeimplementierung eingestellt.**
+
+Im Rahmen dieses Forschungs- und Entwicklungsprojekts konnten wesentliche Erkenntnisse zur agentischen Softwareentwicklung gewonnen und zahlreiche technische Konzepte praktisch validiert werden.
+
+Die Erfahrungen haben gleichzeitig gezeigt, dass einige grundlegende Architekturentscheidungen einer Weiterentwicklung im Sinne der ursprünglichen Projektziele entgegenstehen. Anstatt die bestehende Implementierung durch weitere strukturelle Anpassungen zu erweitern, haben wir uns bewusst für einen technischen Neustart entschieden.
+
+Dieses Repository wird derzeit konsolidiert und anschließend als Referenz für die bisherige Entwicklungsarbeit archiviert. Der Quellcode, die vollständige Entwicklungshistorie, die Architekturentscheidungen, die GitHub-Issues und die dokumentierten Prüfergebnisse bleiben erhalten.
+
+Die gewonnenen Erkenntnisse bilden die Grundlage der nächsten Entwicklungsgeneration.
+
+Das übergeordnete Projekt [HaMi AI Engineering](https://github.com/Snahdul/HaMi-AI-Engineering) wird unverändert fortgeführt.
+
+---
+
 **Agentic software engineering with .NET 11, driven by documented development workflows.**
 
 Die Methodik und ihre Erkenntnisse werden im eigenständigen [HaMi AI Engineering](https://github.com/Snahdul/HaMi-AI-Engineering) dokumentiert. Dieses Repository entwickelt eine ausführbare agentische Umsetzung dieser Arbeitsweise.
