@@ -12,6 +12,8 @@ Dieses Repository wird derzeit konsolidiert und anschließend als Referenz für 
 
 Die gewonnenen Erkenntnisse bilden die Grundlage der nächsten Entwicklungsgeneration.
 
+**Abschlussdokumentation:** [Technischer Endstand](docs/project-conclusion.md) · [Retrospektive und Erkenntnisse](docs/project-retrospective.md). Das Nachfolgeprojekt wird eigenständig initialisiert; diese Repository-Adresse bleibt unverändert.
+
 Das übergeordnete Projekt [HaMi AI Engineering](https://github.com/Snahdul/HaMi-AI-Engineering) wird unverändert fortgeführt.
 
 ---
