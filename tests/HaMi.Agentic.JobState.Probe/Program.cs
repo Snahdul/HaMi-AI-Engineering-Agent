@@ -9,8 +9,139 @@ internal static class Program
     private const string Prefix = "hami-job-probe-";
     private static readonly TimeSpan Deadline = TimeSpan.FromSeconds(20);
 
+    private static byte[] ReadIssue86Asset(string path, string expected)
+    {
+        byte[] bytes = DevelopmentJobEvidence.ReadBoundedFile(path, 32 * 1024);
+        OrderCheck.Require(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)) == expected,
+            "ORDER86_BOOTSTRAP_ASSET_HASH");
+        return bytes;
+    }
+
     private static async Task<int> Main(string[] args)
     {
+        // Temporary one-shot operator invocation, not the approved order runtime.
+        if (args.Length == 3 && args[0] == "issue86-s01-generate" && args[2] == "OWNER-APPROVED-ONE-MODEL-CALL")
+        {
+            string root = Path.GetFullPath(args[1]);
+            string snapshot = Path.Combine(root, "snapshot");
+            byte[] task = ReadIssue86Asset(Path.Combine(root, "OrderStepDependencies.task.txt"),
+                "0F2BFC8EEA6574D1CB15BE2DDDE43054A8EE49498EFDA588253036AF65A33F87");
+            _ = ReadIssue86Asset(Path.Combine(snapshot, "Program.cs"),
+                "23B17395DF16657BD007387BB99F4E632C4589B1E0EB382E5CCFD4542819D450");
+            _ = ReadIssue86Asset(Path.Combine(snapshot, "Demo.csproj"),
+                "02A4A5427978876A0DDF169C5E02EC2FAF8CA07D6E769D5561FF225DFE3613B9");
+            string destination = Path.Combine(snapshot, "OrderStepDependencies.cs");
+            OrderCheck.Require(!File.Exists(destination) && Directory.GetFiles(snapshot).Length == 2
+                && Directory.GetDirectories(snapshot).Length == 0, "ORDER86_BOOTSTRAP_SCOPE");
+            string key = HaMi.Agentic.Cli.Runtime.RuntimeSettings.GetApiKey()
+                ?? throw new InvalidOperationException("ORDER86_BOOTSTRAP_CREDENTIAL");
+            // Refuse a second dispatch under this local preparation, even after unknown outcome.
+            using (var marker = new FileStream(Path.Combine(root, "dispatch.started"), FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                marker.Flush(flushToDisk: true);
+            }
+            using var client = DevelopmentAiGenerator.CreateReservedClient(key);
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+            string source = await new DevelopmentAiGenerator(client, OrderStatusAuthority.Model)
+                .GenerateIssue86BootstrapAsync(new System.Text.UTF8Encoding(false, true).GetString(task), deadline.Token);
+            byte[] bytes = new System.Text.UTF8Encoding(false, true).GetBytes(source);
+            OrderCheck.Require(bytes.Length <= OrderCandidateCheckpoint.MaxBytes, "ORDER86_BOOTSTRAP_SOURCE_SIZE");
+            using (var output = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                output.Write(bytes);
+                output.Flush(flushToDisk: true);
+            }
+            Console.WriteLine($"ORDER86_CANDIDATE: bytes={bytes.Length}; sha256={Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes))}");
+            return 0;
+        }
+
+        if (args.Length == 3 && args[0] == "issue86-s01-correct" && args[2] == "OWNER-APPROVED-ONE-CORRECTION")
+        {
+            string root = Path.GetFullPath(args[1]);
+            string original = Path.Combine(root, "snapshot");
+            string target = Path.Combine(root, "correction-snapshot");
+            var encoding = new System.Text.UTF8Encoding(false, true);
+            byte[] task = ReadIssue86Asset(Path.Combine(root, "OrderStepDependencies.task.txt"),
+                "0F2BFC8EEA6574D1CB15BE2DDDE43054A8EE49498EFDA588253036AF65A33F87");
+            byte[] failed = ReadIssue86Asset(Path.Combine(original, "OrderStepDependencies.cs"),
+                "3941B402B1A7361326A6F7DD6B789C5E4682FBB12A62E086B60C1929D6E92790");
+            byte[] checks = ReadIssue86Asset(Path.Combine(original, "Program.cs"),
+                "23B17395DF16657BD007387BB99F4E632C4589B1E0EB382E5CCFD4542819D450");
+            byte[] project = ReadIssue86Asset(Path.Combine(original, "Demo.csproj"),
+                "02A4A5427978876A0DDF169C5E02EC2FAF8CA07D6E769D5561FF225DFE3613B9");
+            OrderCheck.Require(!Directory.Exists(target) && File.Exists(Path.Combine(root, "dispatch.started")), "ORDER86_CORRECTION_SCOPE");
+            string key = HaMi.Agentic.Cli.Runtime.RuntimeSettings.GetApiKey()
+                ?? throw new InvalidOperationException("ORDER86_BOOTSTRAP_CREDENTIAL");
+            using (var marker = new FileStream(Path.Combine(root, "correction.dispatch.started"), FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                marker.Flush(flushToDisk: true);
+            }
+            using var client = DevelopmentAiGenerator.CreateReservedClient(key);
+            using var cancellation = new CancellationTokenSource();
+            ConsoleCancelEventHandler cancel = (_, e) => { e.Cancel = true; cancellation.Cancel(); };
+            string source;
+            Console.CancelKeyPress += cancel;
+            try
+            {
+                source = await new DevelopmentAiGenerator(client, OrderStatusAuthority.Model)
+                    .CorrectIssue86BootstrapAsync(encoding.GetString(task), encoding.GetString(failed),
+                        "Independent check failed: duplicate output across steps", cancellation.Token);
+            }
+            finally { Console.CancelKeyPress -= cancel; }
+            byte[] bytes = encoding.GetBytes(source);
+            OrderCheck.Require(bytes.Length <= OrderCandidateCheckpoint.MaxBytes, "ORDER86_BOOTSTRAP_SOURCE_SIZE");
+            Directory.CreateDirectory(target);
+            foreach (var item in new (string Name, byte[] Bytes)[]
+                { ("Demo.csproj", project), ("Program.cs", checks), ("OrderStepDependencies.cs", bytes) })
+            {
+                using var output = new FileStream(Path.Combine(target, item.Name), FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                output.Write(item.Bytes);
+                output.Flush(flushToDisk: true);
+            }
+            Console.WriteLine($"ORDER86_CORRECTED: bytes={bytes.Length}; sha256={Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes))}");
+            return 0;
+        }
+
+        if (args.Length == 5 && args[0] == "issue86-s02-mini" && args[4] == "OWNER-APPROVED-S02-MINI")
+        {
+            string root = Path.GetFullPath(args[1]);
+            OrderCheck.Require(args[2] is "5" or "6", "ORDER86_S02_ATTEMPT");
+            string attempt = args[2];
+            var encoding = new System.Text.UTF8Encoding(false, true);
+            string request = Path.Combine(root, "request-" + attempt + ".json");
+            byte[] requestBytes = File.ReadAllBytes(request);
+            OrderCheck.Require(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(requestBytes)) == args[3],
+                "ORDER86_S02_REQUEST_HASH");
+            using var json = System.Text.Json.JsonDocument.Parse(requestBytes);
+            var data = json.RootElement;
+            string? prior = data.GetProperty("previousRegion").GetString();
+            string? diagnostic = data.GetProperty("diagnostic").GetString();
+            OrderCheck.Require(attempt == "1" ? prior is null && diagnostic is null
+                : !string.IsNullOrWhiteSpace(prior) && !string.IsNullOrWhiteSpace(diagnostic)
+                    && File.Exists(Path.Combine(root, "dispatch-1.started")) && File.Exists(Path.Combine(root, "dispatch-2.started")) && File.Exists(Path.Combine(root, "dispatch-3.started")) && File.Exists(Path.Combine(root, "dispatch-4.started")) && (attempt == "5" || File.Exists(Path.Combine(root, "confirmed-failure-5.txt"))), "ORDER86_S02_REQUEST");
+            string key = HaMi.Agentic.Cli.Runtime.RuntimeSettings.GetApiKey()
+                ?? throw new InvalidOperationException("ORDER86_BOOTSTRAP_CREDENTIAL");
+            using (var marker = new FileStream(Path.Combine(root, "dispatch-" + attempt + ".started"), FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            { marker.Flush(flushToDisk: true); }
+            using var client = DevelopmentAiGenerator.CreateReservedClient(key);
+            using var cancellation = new CancellationTokenSource();
+            ConsoleCancelEventHandler cancel = (_, e) => { e.Cancel = true; cancellation.Cancel(); };
+            Console.CancelKeyPress += cancel;
+            string region;
+            try
+            {
+                region = await new DevelopmentAiGenerator(client, "gpt-5.4-mini").GenerateIssue86S02Async(
+                    data.GetProperty("task").GetString()!, data.GetProperty("context").GetString()!, prior, diagnostic, cancellation.Token);
+            }
+            finally { Console.CancelKeyPress -= cancel; }
+            byte[] bytes = encoding.GetBytes(region);
+            OrderCheck.Require(bytes.Length > 0 && bytes.Length <= OrderCandidateCheckpoint.MaxBytes, "ORDER86_S02_REGION_SIZE");
+            using (var output = new FileStream(Path.Combine(root, "region-" + attempt + ".cs.txt"), FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            { output.Write(bytes); output.Flush(flushToDisk: true); }
+            Console.WriteLine($"ORDER86_S02_GENERATED: attempt={attempt}; bytes={bytes.Length}; sha256={Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes))}");
+            return 0;
+        }
+
         if (args.Length == 3 && args[0] == "execution-status-registry-check")
             return await PersistenceBridgeProbe.VerifyStatusRegistryAsync(args[1], args[2]);
 
